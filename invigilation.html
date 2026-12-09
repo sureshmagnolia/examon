@@ -1,0 +1,2409 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/svg+xml" href="magnolia-logo.svg?v=12.8.5">
+    <title>ExamFlow Invigilation Portal v24</title>
+    <script src="/api/env.js"></script>
+    <script src="tailwind.js"></script>
+    <script src="ui-modal.js"></script>
+    <script type="module">
+        import { initializeApp, getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
+            initializeFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, onSnapshot, writeBatch
+        } from "./supabase-bridge.js";
+
+        const app = initializeApp();
+        window.firebase = {
+            auth: getAuth(app), db: initializeFirestore(app, { experimentalAutoDetectLongPolling: true }), provider: new GoogleAuthProvider(),
+            signInWithPopup, signOut, onAuthStateChanged,
+            doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, onSnapshot, writeBatch, deleteField
+        };
+
+    </script>
+    <style>
+        .calendar-day {
+            min-height: 100px;
+            transition: all 0.2s;
+        }
+
+        .calendar-day:hover {
+            background-color: #f9fafb;
+        }
+
+        .slot-card {
+            transition: transform 0.2s;
+        }
+
+        .slot-card:hover {
+            transform: translateY(-2px);
+        }
+
+        /* Custom Scrollbar for Rank List */
+        .custom-scroll::-webkit-scrollbar {
+            width: 4px;
+        }
+
+        .custom-scroll::-webkit-scrollbar-track {
+            background: #f1f1f1;
+        }
+
+        .custom-scroll::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 2px;
+        }
+    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com/css2">
+    <link href="https://fonts.googleapis.com/css2?family=Anek+Malayalam:wght@300;400;600;700&display=swap"
+        rel="stylesheet">
+    <style>
+        .font-malayalam {
+            font-family: 'Anek Malayalam', sans-serif;
+        }
+    </style>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.6.0/jspdf.plugin.autotable.min.js"></script>
+    <!-- Google Drive API Client -->
+    <script src="drive_sync.js?v=v6"></script>
+    <script src="https://accounts.google.com/gsi/client" onload="gisLoaded()" async defer></script>
+    <script src="https://apis.google.com/js/api.js" onload="gapiLoaded()" async defer></script>
+</head>
+
+
+<body class="bg-gray-50 text-gray-800 h-screen flex flex-col overflow-hidden">
+
+
+
+
+    <header
+        class="bg-white/90 backdrop-blur border-b border-gray-200/60 py-1.5 sm:py-2 px-2 sm:px-4 flex justify-between items-center shadow-2xs z-50 shrink-0 min-h-[48px] sm:min-h-[52px] md:min-h-[56px] transition-all relative md:sticky md:top-0 w-full max-w-full overflow-hidden box-border">
+        <div class="flex items-center gap-1 sm:gap-2 overflow-hidden min-w-0 shrink">
+            <div class="bg-indigo-50 p-1 sm:p-1.5 md:p-2 rounded-lg shadow-2xs shrink-0 flex items-center justify-center">
+                <svg class="h-6 w-6 sm:h-8 sm:w-8 md:h-10 md:w-10 magnolia-logo-svg drop-shadow-xs cursor-pointer" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                        <linearGradient id="invigLogoCenterGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" style="stop-color:#FFDF00" />
+                            <stop offset="100%" style="stop-color:#D4AF37" />
+                        </linearGradient>
+                    </defs>
+                    <g transform="translate(100, 100)">
+                        <g class="magnolia-logo-petals">
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(0)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(45)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(90)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(135)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(180)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(225)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(270)" />
+                            <path d="M 0 0 C 18 -15, 22 -45, 0 -55 C -22 -45, -18 -15, 0 0 Z" fill="#818cf8" transform="rotate(315)" />
+                        </g>
+                        <circle cx="0" cy="0" r="12" fill="url(#invigLogoCenterGradient)" />
+                    </g>
+                </svg>
+            </div>
+            <div class="flex flex-col justify-center min-w-0 pr-1">
+                <h1 class="text-xs sm:text-sm md:text-base font-bold text-gray-900 leading-tight truncate">
+                    <span class="hidden min-[420px]:inline">Invigilation </span>Portal <span class="text-indigo-600">24.0</span>
+                </h1>
+                <p id="header-college-name"
+                    class="text-[9.5px] sm:text-[10.5px] md:text-xs text-gray-600 font-semibold truncate leading-tight">Exam Wing</p>
+                <p class="text-[8px] sm:text-[9px] text-gray-400 font-normal truncate leading-tight tracking-tight select-none" title="Created and Maintained by S. Kutty">
+                    <span class="hidden sm:inline">Created and Maintained </span>by <span class="text-gray-500 font-medium">S. Kutty</span>
+                </p>
+            </div>
+        </div>
+
+        <div id="auth-section" class="hidden flex items-center gap-1 sm:gap-1.5 md:gap-2.5 shrink min-w-0 ml-auto">
+            <button onclick="openModal('help-modal')"
+                class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 p-1 sm:p-1.5 md:px-2.5 md:py-1.5 rounded-md text-xs md:text-sm font-bold transition flex items-center gap-1 shadow-2xs shrink-0"
+                title="User Guide / സഹായം">
+                <svg class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0 1 18 0z" />
+                </svg>
+                <span class="hidden md:inline">Help</span>
+            </button>
+
+            <button id="btn-hod-monitor" onclick="openHodMonitorModal()"
+                class="hidden bg-purple-100 hover:bg-purple-200 text-purple-700 border border-purple-200 p-1 sm:p-1.5 md:px-2.5 md:py-1.5 rounded-md text-xs md:text-sm font-bold transition flex items-center gap-1 shadow-2xs shrink-0"
+                title="HoD Monitor">
+                <svg class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                </svg>
+                <span class="hidden lg:inline">HoD Monitor</span>
+            </button>
+
+            <!-- Principal / Executive Monitor Button -->
+            <button id="btn-principal-monitor" onclick="openPrincipalMonitorModal()"
+                class="hidden bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300 p-1 sm:p-1.5 md:px-2.5 md:py-1.5 rounded-md text-xs md:text-sm font-bold transition flex items-center gap-1 shadow-2xs shrink-0"
+                title="Principal / Executive Faculty Monitor">
+                <svg class="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                        d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4" />
+                </svg>
+                <span class="hidden lg:inline">Principal Monitor</span>
+            </button>
+
+            <!-- Super Admin Switch College Button -->
+            <button id="btn-super-admin-switch"
+                class="hidden bg-amber-500 hover:bg-amber-600 text-white p-1 sm:p-1.5 md:px-2.5 md:py-1.5 rounded-md text-xs md:text-sm font-bold transition flex items-center gap-1 shadow-2xs border border-amber-400 shrink-0"
+                title="Super Admin: Switch College">
+                <span>👑</span>
+                <span class="hidden lg:inline">Switch College</span>
+            </button>
+
+            <div class="text-right flex flex-col justify-center min-w-0" id="user-info-container">
+                <div id="user-name"
+                    class="hidden lg:block text-xs md:text-sm font-bold text-gray-800 truncate max-w-[80px] lg:max-w-[130px]">User</div>
+                <div class="flex items-center justify-end gap-1">
+                    <div id="user-role"
+                        class="hidden xl:block text-[10px] md:text-xs text-indigo-600 font-bold uppercase tracking-wider">
+                        Role</div>
+                    <div id="sync-status"
+                        class="text-[9px] md:text-[10px] font-bold text-gray-400 flex items-center gap-1 shrink-0"
+                        title="Cloud Sync Status">
+                        <span class="w-1.5 h-1.5 rounded-full bg-gray-400"></span><span
+                            class="hidden md:inline">Sync</span>
+                    </div>
+                </div>
+            </div>
+
+            <button id="logout-btn"
+                class="bg-gray-100 hover:bg-gray-200 text-gray-700 px-2 py-1 sm:px-2.5 sm:py-1.5 md:px-3 md:py-2 rounded-md text-xs sm:text-sm font-bold transition border border-gray-200 shrink-0 flex items-center gap-1 shadow-2xs"
+                title="Logout">
+                <svg class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                </svg>
+                <span>Logout</span>
+            </button>
+        </div>
+    </header>
+
+    <main class="flex-1 overflow-y-auto p-3 sm:p-4 md:p-6 relative max-w-full overflow-x-hidden">
+
+        <div id="view-login" class="absolute inset-0 flex items-center justify-center bg-gray-50 z-50">
+            <div class="bg-white p-8 rounded-xl shadow-xl text-center max-w-md w-full border border-gray-200">
+                <h2 class="text-2xl font-bold text-gray-900 mb-2">Staff Login</h2>
+                <p class="text-sm text-gray-500 mb-6">Sign in to manage duties.</p>
+                <button id="login-btn"
+                    class="w-full bg-indigo-600 text-white py-3 rounded-lg font-bold shadow hover:bg-indigo-700">Sign in
+                    with Google</button>
+                <p id="login-status" class="mt-4 text-xs text-red-500"></p>
+            </div>
+        </div>
+
+        <div id="view-admin" class="hidden max-w-7xl mx-auto">
+            <div id="admin-today-container" class="mb-6 hidden"></div>
+
+            <div class="flex p-1 space-x-1 bg-gray-100 rounded-xl mb-6 select-none">
+                <button id="tab-btn-staff" onclick="switchAdminTab('staff')" class="flex-1 py-2 px-1 sm:px-2 text-xs md:text-sm font-bold rounded-lg transition shadow bg-white text-indigo-600 text-center truncate">
+                    Staff
+                </button>
+                <button id="tab-btn-slots" onclick="switchAdminTab('slots')" class="flex-1 py-2 px-1 sm:px-2 text-xs md:text-sm font-bold rounded-lg transition text-gray-500 hover:bg-gray-200 text-center truncate">
+                    Duty Allocation
+                </button>
+                <button id="tab-btn-attendance" onclick="switchAdminTab('attendance')" class="flex-1 py-2 px-1 sm:px-2 text-xs md:text-sm font-bold rounded-lg transition text-gray-500 hover:bg-gray-200 text-center truncate">
+                    Attendance
+                </button>
+            </div>
+
+            <div id="tab-content-staff" class="grid grid-cols-1 lg:grid-cols-4 gap-6">
+                <div class="lg:col-span-1 space-y-6">
+                    <div class="glass-card p-4">
+                        <h3 class="text-xs font-bold text-indigo-500 uppercase tracking-wider mb-4">Overview</h3>
+
+                        <div class="flex justify-between items-center mb-2">
+                            <span class="text-sm text-gray-700">Total Staff</span>
+                            <span id="stat-total-staff"
+                                class="font-bold text-gray-900 bg-indigo-50/50 px-2 py-0.5 rounded border border-indigo-100">0</span>
+                        </div>
+
+                        <div class="text-xs text-center text-indigo-600 font-medium bg-indigo-50/50 p-2 rounded border border-indigo-100"
+                            id="lbl-academic-year">
+                            Calculating AY...
+                        </div>
+                    </div>
+                    <button onclick="openAddStaffModal()"
+                        class="w-full bg-indigo-600 text-white px-4 py-3 rounded-lg shadow-sm hover:bg-indigo-700 font-medium text-sm flex justify-center gap-2">
+                        <span>+</span> Add Staff
+                    </button>
+                    <button id="btn-sync-perms" onclick="syncAllStaffPermissions()" class="w-full bg-yellow-500 hover:bg-yellow-600 text-white text-sm font-bold px-4 py-2.5 rounded-lg shadow-sm flex items-center justify-center gap-2 transition">
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5"
+                            stroke="currentColor" class="w-4 h-4">
+                            <path stroke-linecap="round" stroke-linejoin="round"
+                                d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+                        </svg>
+                        Sync Permissions
+                    </button>
+                    <div class="mt-4 pt-4 border-t border-gray-200">
+                        <label class="block text-xs font-bold text-gray-400 uppercase mb-2">Bulk Actions</label>
+                        <div class="flex gap-2 mb-2">
+                            <button onclick="downloadStaffTemplate()"
+                                class="flex-1 bg-white border border-gray-300 text-gray-600 text-xs font-bold py-2 rounded hover:bg-gray-50 flex items-center justify-center gap-1">
+                                <span>⬇️</span> Template
+                            </button>
+                            <button onclick="document.getElementById('staff-csv-upload').click()"
+                                class="flex-1 bg-green-50 border border-green-200 text-green-700 text-xs font-bold py-2 rounded hover:bg-green-100 flex items-center justify-center gap-1">
+                                <span>⬆️</span> Upload
+                            </button>
+                        </div>
+                        <input type="file" id="staff-csv-upload" accept=".csv" class="hidden"
+                            onchange="handleStaffCSVUpload(this)">
+                    </div>
+                    <div class="mt-4 pt-4 border-t border-gray-200">
+                        <label class="block text-xs font-bold text-gray-400 uppercase mb-2">System Data</label>
+                              <button onclick="downloadMasterBackup()"
+                                  class="w-full mb-2 bg-indigo-50 text-indigo-700 border border-indigo-200 px-3 py-2 rounded text-xs font-bold hover:bg-indigo-100 flex items-center justify-center gap-2 transition">
+                                  <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                          d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                  </svg>
+                                  Backup All Data (JSON)
+                              </button>
+
+                            <!-- Added Google Drive Manual Sync Controls -->
+                                <div class="grid grid-cols-2 gap-2 mb-2">
+                                    <button onclick="if(window.syncData) { const btn = this; const old = btn.innerHTML; btn.innerHTML='⏳...'; window.syncData('INVIG_MANUAL').then(()=>btn.innerHTML=old).catch(()=>btn.innerHTML=old); }"
+                                        class="bg-blue-600 text-white border border-blue-700 px-2 py-2 rounded text-xs font-bold hover:bg-blue-700 flex items-center justify-center gap-1 shadow-sm transition">
+                                        ☁️ Push to Drive
+                                    </button>
+                                  <button onclick="if(window.executeDriveRestore) { UiModal.alert('Updates available on ribbon!'); } else if(window.restoreFromDrive) { window.restoreFromDrive(); } else { UiModal.alert('Drive not linked.'); }"
+                                      class="bg-white text-blue-600 border border-blue-300 px-2 py-2 rounded text-xs font-bold hover:bg-blue-50 flex items-center justify-center gap-1 shadow-sm transition">
+                                      📥 Fetch from Drive
+                                  </button>
+                              </div>
+                              <div class="w-full h-px bg-gray-200 mb-3 mt-1"></div>
+
+                              <button onclick="document.getElementById('restore-master-upload').click()"
+                            class="w-full bg-white text-red-600 border border-red-200 px-3 py-2 rounded text-xs font-bold hover:bg-red-50 flex items-center justify-center gap-2 transition">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15">
+                                </path>
+                            </svg>
+                            Restore Full Backup
+                        </button>
+
+                        <button onclick="if(window.emergencyLogRecovery) window.emergencyLogRecovery()"
+                            class="w-full mt-2 bg-orange-50 text-orange-700 border border-orange-200 px-3 py-2 rounded text-[11px] font-bold hover:bg-orange-100 flex items-center justify-center gap-2 transition shadow-sm">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                            Emergency Log Recovery
+                        </button>
+
+                        <button onclick="startNewAcademicYear()"
+                            class="w-full mt-4 bg-red-100 text-red-700 border border-red-200 px-3 py-3 rounded text-xs font-bold hover:bg-red-200 flex items-center justify-center gap-2 transition shadow-sm">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+                                ⚠️ Start New Academic Year (Wipe All)
+                        </button>
+
+                        
+                        
+                        <input type="file" id="restore-master-upload" accept=".json" class="hidden"
+                            onchange="handleMasterRestore(this)">
+                    </div>
+                    <button onclick="openRoleConfigModal()"
+                        class="w-full mt-2 bg-white text-gray-700 border border-gray-300 px-4 py-3 rounded-lg shadow-sm hover:bg-gray-50 font-medium text-sm flex justify-center gap-2 transition">
+                        <span>⚙️</span> Settings & Roles
+                    </button>
+                </div>
+
+                <div class="lg:col-span-3 glass-panel p-1 border-0 flex flex-col">
+                    <div
+                        class="p-4 border-b border-white/20 bg-white/40 flex flex-wrap justify-between items-center gap-2 rounded-t-lg">
+                        <div class="flex items-center gap-3">
+                            <h2 class="font-bold text-gray-800">Staff & Duty Load</h2>
+                            <button id="btn-staff-list-lock" onclick="toggleStaffListLock()"
+                                class="bg-gray-100 text-gray-500 border border-gray-300 px-3 py-1 rounded text-xs font-bold transition flex items-center gap-1 hover:bg-gray-200">
+                                <span>🔒</span> Locked
+                            </button>
+                            </div>
+                          <div class="flex items-center gap-3">
+                              <label class="text-xs font-bold text-gray-500 flex items-center gap-1 cursor-pointer">
+                                  <input type="checkbox" id="show-inactive-staff" onchange="filterStaffTable()" class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                  Show Inactive
+                              </label>
+                              <input type="text" id="staff-search" placeholder="Search..."
+                                  class="pl-2 py-1 border border-gray-300 rounded text-sm w-48" oninput="filterStaffTable()">
+                          </div>
+                      </div>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200">
+                            <thead class="bg-gray-50 hidden md:table-header-group">
+                                <tr>
+                                    <th class="px-6 py-3 text-left text-xs font-bold text-gray-500 uppercase">Staff</th>
+                                    <th class="px-6 py-3 text-center text-xs font-bold text-gray-500 uppercase">Target
+                                    </th>
+                                    <th class="px-6 py-3 text-center text-xs font-bold text-gray-500 uppercase">Done
+                                    </th>
+                                    <th class="px-6 py-3 text-center text-xs font-bold text-gray-500 uppercase">Pending
+                                    </th>
+                                    <th class="px-6 py-3 text-right text-xs font-bold text-gray-500 uppercase">Manage
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody id="staff-table-body" class="bg-white divide-y divide-gray-200"></tbody>
+                        </table>
+                    </div>
+                    <div class="h-24 md:hidden"></div>
+                    <div id="staff-pagination-controls"
+                            class="fixed bottom-0 left-0 w-full z-50 bg-white border-t border-gray-200 px-4 py-3 pb-8 md:pb-0 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.1)] flex justify-between items-center md:static md:w-auto md:bg-transparent md:border-0 md:shadow-none md:p-0 md:mt-4">                        <button id="btn-staff-prev"
+                            class="px-3 py-1.5 text-xs font-bold text-gray-700 bg-white border border-gray-300 rounded-md shadow-sm hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1">
+                            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M15 19l-7-7 7-7" />
+                            </svg>
+                            Prev
+                        </button>
+                        <span id="staff-page-info" class="text-xs text-gray-600 font-medium">Page 1 of 1</span>
+                        <button id="btn-staff-next"
+                            class="px-3 py-1.5 text-xs font-bold text-gray-700 bg-white border border-gray-300 rounded-md shadow-sm hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1">
+                            Next
+                            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M9 5l7 7-7 7" />
+                            </svg>
+                        </button>
+                    </div>
+
+
+
+
+                </div>
+            </div>
+
+            <div id="tab-content-slots" class="hidden space-y-6">
+
+                <div class="glass-panel p-4 flex flex-col sm:flex-row flex-wrap gap-4 items-center justify-between">
+                    <div class="mb-2 sm:mb-0 text-center sm:text-left">
+                        <h2 class="text-lg font-bold text-gray-800">Duty Allocation Manager</h2>
+                        <p class="text-xs text-gray-500">Auto-assign invigilators based on pending duty load.</p>
+                    </div>
+                    <div class="flex flex-wrap gap-2 justify-center sm:justify-end w-full sm:w-auto">
+                        <button onclick="openAddSlotModal()"
+                            class="bg-white text-indigo-700 border border-indigo-200 px-3 py-2 rounded-md text-xs font-bold hover:bg-indigo-50 shadow-sm flex items-center gap-1">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M12 4v16m8-8H4" />
+                            </svg>
+                            Add Slot
+                        </button>
+
+                        <button onclick="calculateSlotsFromSchedule()"
+                            class="bg-green-50 text-green-700 border border-green-200 px-3 py-2 rounded-md text-xs font-bold hover:bg-green-100 transition">
+                            Sync Cloud
+                        </button>
+
+                        <button onclick="openMergeSlotsModal()"
+                        class="bg-blue-50 text-blue-700 border border-blue-200 px-3 py-2 rounded-md text-xs font-bold hover:bg-blue-100 transition shadow-sm flex items-center gap-1">
+                        <span>🔗</span> Merge Slots
+                        </button>
+
+
+                        
+                        <button onclick="runAutoAllocation()"
+                            class="bg-indigo-600 text-white px-3 py-2 rounded-md text-xs font-bold hover:bg-indigo-700 shadow-sm transition">
+                            Auto-Assign
+                        </button>
+
+
+
+                        <button onclick="viewAutoAssignLogs()"
+                            class="bg-white text-gray-600 border border-gray-300 px-3 py-2 rounded-md text-xs font-bold hover:bg-gray-50 shadow-sm flex items-center gap-1 transition">
+                            <span>📜</span> Logs
+                        </button>
+
+                        <button onclick="viewActivityLogs()"
+                            class="bg-white text-gray-700 border border-gray-300 px-3 py-2 rounded-md text-xs font-bold hover:bg-gray-50 shadow-sm flex items-center gap-1"
+                            title="View User Activity History">
+                            <span>🕒</span> Activity
+                        </button>
+
+                        <button onclick="window.openFacultyPeriodReport()"
+                            class="bg-teal-50 text-teal-700 border border-teal-200 px-3 py-2 rounded-md text-xs font-bold hover:bg-teal-100 shadow-sm flex items-center gap-1"
+                            title="Faculty Duty Report for a Period">
+                            <span>📋</span> Period Report
+                        </button>
+
+
+                        <button onclick="window.openAllUpcomingNotificationModal()"
+                            class="bg-green-600 text-white px-3 py-2 rounded-md text-xs font-bold hover:bg-green-700 shadow-sm flex items-center gap-1 transition">
+                            📢 Notify All
+                        </button>
+
+                        <button onclick="window.openCustomEmailModal()"
+                            class="bg-indigo-600 text-white px-3 py-2 rounded-md text-xs font-bold hover:bg-indigo-700 shadow-sm flex items-center gap-1 transition">
+                            ✉️ Custom Email
+                        </button>
+
+
+                        <button onclick="lockAllSessions()"
+                            class="bg-red-600 text-white px-3 py-2 rounded-md text-xs font-bold hover:bg-red-700 shadow-sm flex items-center gap-1 transition">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M12 15v2m-6 4h12a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                            </svg>
+                            Lock All
+                        </button>
+                    </div>
+                </div>
+
+                <div id="admin-slots-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+            </div>
+
+            <div id="tab-content-attendance" class="hidden space-y-6">
+
+                <div class="glass-panel p-4 sm:p-6">
+<!-- ✅ MODERNIZED: Department Completion Notification Tool -->
+<div class="bg-gradient-to-r from-indigo-50 to-white p-5 rounded-2xl border border-indigo-100 flex flex-col lg:flex-row items-center gap-6 mb-8 shadow-sm">
+    <div class="flex-1 border-b lg:border-b-0 lg:border-r border-indigo-100 pb-4 lg:pb-0 lg:pr-6 text-center lg:text-left">
+        <h4 class="text-sm font-black text-indigo-900 uppercase tracking-widest flex items-center justify-center lg:justify-start gap-2 mb-1">
+            <span class="text-lg">📧</span> Department Completion Reports
+        </h4>
+        <p class="text-[10px] text-indigo-500 font-bold uppercase tracking-tight">Consolidated daily duty reports for HODs</p>
+    </div>
+    
+    <div class="flex flex-col sm:flex-row items-center gap-3 w-full lg:w-auto">
+        <!-- Modern Custom Dropdown -->
+        <div class="relative w-full sm:w-auto">
+            <select id="dept-completion-session-select" 
+                class="appearance-none w-full sm:min-w-[240px] bg-white border-2 border-indigo-50 hover:border-indigo-200 text-indigo-950 px-4 py-3 rounded-xl text-xs font-black shadow-sm focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 outline-none transition-all cursor-pointer">
+                <option value="">-- Select Completed Session --</option>
+            </select>
+            <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-4 text-indigo-400">
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M19 9l-7 7-7-7" />
+                </svg>
+            </div>
+        </div>
+
+        <button onclick="triggerDeptCompletionNotification()" 
+            class="w-full sm:w-auto bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white px-6 py-3 rounded-xl text-xs font-black shadow-lg shadow-indigo-200 transition-all flex items-center justify-center gap-2 whitespace-nowrap">
+            <span>🚀</span> Notify HODs
+        </button>
+    </div>
+</div>
+
+
+                    <div class="flex flex-col gap-4 mb-6">
+                        <div class="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+                            <h2 class="text-lg font-bold text-gray-800 shrink-0">Duty Attendance Register</h2>
+
+                            <div class="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 w-full lg:w-auto">
+                                <button onclick="openVacationReportModal()"
+                                    class="col-span-2 sm:col-span-1 justify-center bg-orange-600 text-white px-4 py-2 rounded shadow-sm hover:bg-orange-700 text-xs font-bold flex items-center gap-2 transition sm:ml-2">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0 1 18 0z"></path></svg>
+                                    Vacation Report
+                                </button>
+                                
+                                <button onclick="downloadAttendanceTemplate()"
+                                    class="justify-center bg-white border border-gray-300 text-gray-600 px-3 py-2 rounded shadow-sm hover:bg-gray-50 text-xs font-bold flex items-center gap-1 transition">
+                                    <span>⬇️</span> Template
+                                </button>
+
+                                <button onclick="document.getElementById('att-csv-upload').click()"
+                                    class="justify-center bg-blue-50 border border-blue-200 text-blue-700 px-3 py-2 rounded shadow-sm hover:bg-blue-100 text-xs font-bold flex items-center gap-1 transition">
+                                    <span>⬆️</span> Upload CSV
+                                </button>
+                                <input type="file" id="att-csv-upload" accept=".csv" class="hidden"
+                                    onchange="handleAttendanceCSVUpload(this)">
+
+                                <button onclick="downloadAttendanceCSV()"
+                                    class="col-span-2 sm:col-span-1 justify-center bg-green-600 text-white px-4 py-2 rounded shadow-sm hover:bg-green-700 text-xs font-bold flex items-center gap-2 transition">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                    </svg>
+                                    Download Register
+                                </button>
+
+                                <button onclick="printAttendanceReport()"
+                                    class="col-span-2 sm:col-span-1 justify-center bg-purple-600 text-white px-4 py-2 rounded shadow-sm hover:bg-purple-700 text-xs font-bold flex items-center gap-2 transition sm:ml-2">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z">
+                                        </path>
+                                    </svg>
+                                    Print Report
+                                </button>
+
+                                <button onclick="downloadAttendancePDF()"
+                                    class="col-span-2 sm:col-span-1 justify-center bg-red-600 text-white px-4 py-2 rounded shadow-sm hover:bg-red-700 text-xs font-bold flex items-center gap-2 transition sm:ml-2">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                                    Download PDF
+                                </button>
+
+
+                                <button onclick="openManageHistoricalDataModal()"
+                                    class="col-span-2 sm:col-span-1 justify-center bg-white border border-red-200 text-red-600 px-4 py-2 rounded shadow-sm hover:bg-red-50 text-xs font-bold flex items-center gap-2 transition sm:ml-2">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                    </svg>
+                                    Manage Historical Data
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col sm:flex-row gap-2 sm:gap-4 items-start sm:items-end mb-6">
+                        <div class="w-full sm:flex-1">
+                            <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Select Session</label>
+                            <select id="attendance-session-select"
+                                class="w-full p-2 border border-gray-300 rounded bg-white text-sm"
+                                onchange="loadSessionAttendance()">
+                                <option value="">-- Select Session --</option>
+                            </select>
+                        </div>
+                        <div class="hidden sm:block text-right">
+                            <span class="text-xs text-gray-400">Select a session to verify staff presence.</span>
+                        </div>
+                    </div>
+
+                    <div id="attendance-area" class="hidden">
+
+
+                        <div class="bg-gray-50 p-4 rounded-lg border border-gray-200 mb-4">
+                            <div class="mb-4 pb-4 border-b border-gray-200">
+                                <h3 class="font-bold text-gray-700 text-xs uppercase mb-2">Session Supervision</h3>
+                                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <div class="relative">
+                                        <label class="block text-[10px] font-bold text-gray-500 uppercase mb-1">Chief
+                                            Superintendent (CS)</label>
+                                        <input type="text" id="att-cs-search" placeholder="Search CS Name..."
+                                            class="w-full p-2 border border-gray-300 rounded text-sm bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                                            autocomplete="off">
+                                        <input type="hidden" id="att-cs-email">
+                                        <div id="att-cs-results"
+                                            class="absolute z-20 w-full bg-white border border-gray-200 rounded-lg shadow-xl mt-1 max-h-48 overflow-y-auto custom-scroll hidden">
+                                        </div>
+                                    </div>
+
+                                    <div class="relative">
+                                        <label class="block text-[10px] font-bold text-gray-500 uppercase mb-1">Senior
+                                            Asst. Supt. (SAS)</label>
+                                        <input type="text" id="att-sas-search" placeholder="Search SAS Name..."
+                                            class="w-full p-2 border border-gray-300 rounded text-sm bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                                            autocomplete="off">
+                                        <input type="hidden" id="att-sas-email">
+                                        <div id="att-sas-results"
+                                            class="absolute z-20 w-full bg-white border border-gray-200 rounded-lg shadow-xl mt-1 max-h-48 overflow-y-auto custom-scroll hidden">
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="flex justify-between items-center mb-2">
+                                <h3 class="font-bold text-gray-700 text-sm">Staff on Duty</h3>
+                                <span class="text-xs text-gray-500" id="att-count-display">0 Present</span>
+                            </div>
+
+                            <div id="attendance-list" class="space-y-2"></div>
+
+                            <div class="mt-4 pt-4 border-t border-gray-200">
+                                <label class="block text-xs font-bold text-indigo-600 uppercase mb-2">Add Substitute /
+                                    Replacement</label>
+                                <div class="flex gap-2 relative">
+                                    <div class="flex-1 relative">
+                                        <input type="text" id="att-substitute-search"
+                                            placeholder="Type 3+ chars to search faculty..."
+                                            class="w-full p-2 border border-gray-300 rounded text-sm bg-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                                            autocomplete="off">
+
+                                        <div id="att-substitute-results"
+                                            class="absolute z-20 w-full bg-white border border-gray-200 rounded-lg shadow-xl mt-1 max-h-48 overflow-y-auto custom-scroll hidden">
+                                        </div>
+                                    </div>
+                                    <button id="btn-att-add" onclick="addSubstituteToAttendance()"
+                                        class="bg-indigo-100 text-indigo-700 px-4 py-2 rounded text-xs font-bold hover:bg-indigo-200 transition flex items-center gap-1">
+                                        <span>+</span> Add
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-col sm:flex-row justify-between items-center mt-4 border-t pt-4 gap-3">
+
+                            <div id="att-lock-status"
+                                class="text-xs font-bold text-gray-400 italic w-full sm:w-auto text-center sm:text-left order-2 sm:order-1">
+                            </div>
+
+                            <div class="grid grid-cols-2 sm:flex gap-2 w-full sm:w-auto order-1 sm:order-2">
+                                <button id="btn-att-lock"
+                                    class="justify-center bg-gray-100 text-gray-600 border border-gray-300 px-3 py-2 rounded shadow-sm hover:bg-gray-200 font-bold text-xs flex items-center gap-2 transition">
+                                    <span>🔒</span> Lock
+                                </button>
+
+                                <button id="btn-att-save" onclick="saveAttendance()"
+                                    class="justify-center bg-green-600 text-white px-4 py-2 rounded shadow hover:bg-green-700 font-bold text-xs flex items-center gap-2 transition">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M5 13l4 4L19 7"></path>
+                                    </svg>
+                                    Confirm & Update
+                                </button>
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <div id="attendance-placeholder" class="text-center py-10 text-gray-400 italic">
+                        Select a session above to mark attendance.
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="view-staff" class="hidden max-w-7xl mx-auto fade-in h-auto md:h-full flex flex-col pb-32 md:pb-2">
+
+           <div class="flex flex-col md:flex-row gap-6 h-auto md:h-full">
+
+                <div class="md:w-1/4 flex flex-col gap-4 h-auto md:h-full md:overflow-y-auto custom-scroll pr-2">
+
+                    <div class="glass-panel p-6 shrink-0">
+                        <h2 class="text-xl font-bold text-gray-800 mb-1">Hello, <span
+                                id="staff-view-name">Invigilator</span></h2>
+                        <p class="text-xs text-gray-500 mb-4">Welcome to your duty portal.</p>
+
+                        <div class="grid grid-cols-2 gap-2 mb-4">
+                            <div class="bg-indigo-50 border border-indigo-100 p-3 rounded-lg text-center">
+                                <p class="text-[10px] font-bold text-indigo-500 uppercase">Pending</p>
+                                <p class="text-2xl font-black text-indigo-700" id="staff-view-pending">-</p>
+                            </div>
+                            <div id="staff-completed-card"
+                                class="bg-green-50 border border-green-100 p-3 rounded-lg text-center cursor-pointer hover:bg-green-100 transition shadow-sm relative group">
+                                <p
+                                    class="text-[10px] font-bold text-green-600 uppercase flex justify-center items-center gap-1">
+                                    Completed
+                                    <svg class="w-3 h-3 opacity-0 group-hover:opacity-100 transition" fill="none"
+                                        stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0 1 18 0z"></path>
+                                    </svg>
+                                </p>
+                                <p class="text-2xl font-black text-green-700" id="staff-view-completed">-</p>
+                            </div>
+                        </div>
+
+                        <!-- 🎓 Download Certificate Section -->
+                        <div class="bg-white/50 border border-emerald-100 rounded-xl p-3 mb-4 shadow-sm">
+                            <p class="text-[10px] text-gray-500 mb-2 leading-tight">
+                                <span class="text-emerald-600 font-bold">Note:</span> You can download a certificate of invigilation duties completed, for documentation.
+                            </p>
+                            <button onclick="downloadInvigilationCertificate()" 
+                                class="w-full bg-gradient-to-br from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white text-[10px] font-black uppercase tracking-wider py-2.5 px-4 rounded-lg shadow border border-emerald-800 flex items-center justify-center gap-2 transition-all active:scale-95">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                                </svg>
+                                Download Certificate
+                            </button>
+                        </div>
+                        
+                    </div>
+
+                    <div
+                        class="bg-gradient-to-br from-indigo-50 to-white p-4 rounded-lg shadow-sm border border-indigo-100 shrink-0 min-h-[250px] max-h-[350px] overflow-y-auto custom-scroll mt-4">
+                        <div class="flex justify-between items-center mb-2 pb-2 border-b border-indigo-100">
+                            <h3 class="text-xs font-bold text-indigo-600 uppercase flex items-center gap-1">
+                                <span>♻️</span> Duty Exchange Basket
+                            </h3>
+                            <span id="market-count-badge"
+                                class="bg-indigo-600 text-white text-[10px] px-1.5 py-0.5 rounded-full font-bold">0</span>
+                        </div>
+
+                        <div class="mb-3">
+                            <input type="text" id="exchange-search-input" placeholder="🔍 Search by faculty name..."
+                                class="w-full p-2 text-xs border border-indigo-200 rounded shadow-sm focus:outline-none focus:border-indigo-500 bg-white/80">
+                        </div>
+
+                        <div id="staff-market-list" class="space-y-2">
+                            <p class="text-xs text-gray-400 italic text-center py-2">No duties available for exchange.
+                            </p>
+                        </div>
+                    </div>
+
+
+                    <div
+                        class="hidden md:flex bg-white p-4 rounded-lg shadow-sm border border-gray-200 h-[600px] flex-col">
+                        <div class="flex justify-between items-center border-b pb-2 mb-2 shrink-0">
+                            <div>
+                                <h3 class="text-xs font-bold text-gray-500 uppercase">Duty Priority List</h3>
+                                <span class="text-[9px] bg-gray-100 px-1.5 py-0.5 rounded text-gray-600">Highest Pending
+                                    1st</span>
+                            </div>
+                            <button onclick="openDutyNormsModal()"
+                                class="text-[10px] text-indigo-600 border border-indigo-200 bg-indigo-50 px-2 py-1 rounded hover:bg-indigo-100 font-bold flex items-center gap-1">
+                                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0 1 18 0z" />
+                                </svg>
+                                Norms
+                            </button>
+                        </div>
+                        <div id="staff-rank-list" class="space-y-1 overflow-y-auto custom-scroll flex-1 pr-1"></div>
+                        <div id="staff-rank-pagination" class="mt-2 pt-2 border-t border-gray-100 shrink-0"></div>
+                    </div>
+
+
+
+                </div>
+
+
+                <div class="md:w-3/4 flex flex-col gap-4 h-auto md:h-full">
+
+                    <div class="glass-panel flex flex-col flex-1 relative border-0">
+                        <div
+                            class="p-4 border-b border-gray-200 flex justify-between items-center bg-gray-50 shrink-0 rounded-t-lg">
+                            <h2 class="text-lg font-bold text-gray-800 flex items-center gap-2">
+                                <svg class="w-5 h-5 text-gray-500" fill="none" stroke="currentColor"
+                                    viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                        d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                                </svg>
+                                <span id="cal-month-title">Month Year</span>
+                            </h2>
+                            <div class="flex gap-2">
+                                <button id="cal-prev" class="p-1 hover:bg-gray-200 rounded"><svg class="w-5 h-5"
+                                        fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M15 19l-7-7 7-7" />
+                                    </svg></button>
+                                <button id="cal-next" class="p-1 hover:bg-gray-200 rounded"><svg class="w-5 h-5"
+                                        fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M9 5l7 7-7 7" />
+                                    </svg></button>
+                            </div>
+                        </div>
+
+                        <div
+                            class="grid grid-cols-7 border-b border-gray-200 bg-gray-50 text-center text-xs font-semibold text-gray-500 py-2 shrink-0">
+                            <div>SUN</div>
+                            <div>MON</div>
+                            <div>TUE</div>
+                            <div>WED</div>
+                            <div>THU</div>
+                            <div>FRI</div>
+                            <div>SAT</div>
+                        </div>
+
+                        <div id="calendar-grid" class="grid grid-cols-7 flex-1 overflow-y-auto custom-scroll bg-white">
+                        </div>
+
+                        <div
+                            class="p-2 bg-gray-50 text-[10px] text-gray-500 flex gap-4 justify-center border-t shrink-0 rounded-b-lg">
+                            <span class="flex items-center gap-1"><span
+                                    class="w-2 h-2 rounded-full bg-green-500"></span> Available</span>
+                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-blue-600"></span>
+                                Assigned</span>
+                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-red-500"></span>
+                                Unavailable</span>
+                            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-gray-300"></span>
+                                Full/Locked</span>
+                        </div>
+                    </div>
+
+                    <div class="md:hidden bg-white p-4 rounded-lg shadow-sm border border-gray-200 h-[400px] flex flex-col">
+                        <div class="flex justify-between items-center border-b pb-2 mb-2 shrink-0">
+                            <div>
+                                <h3 class="text-xs font-bold text-gray-500 uppercase">Duty Priority List</h3>
+                                <span class="text-[9px] bg-gray-100 px-1.5 py-0.5 rounded text-gray-600">Highest Pending
+                                    1st</span>
+                            </div>
+                            <button onclick="openDutyNormsModal()"
+                                class="text-[10px] text-indigo-600 border border-indigo-200 bg-indigo-50 px-2 py-1 rounded hover:bg-indigo-100 font-bold flex items-center gap-1">
+                                Norms
+                            </button>
+                        </div>
+                        <div id="staff-rank-list-mobile" class="space-y-1 overflow-y-auto custom-scroll flex-1 pr-1">
+                        </div>
+                        <div id="staff-rank-mobile-pagination" class="mt-2 pt-2 border-t border-gray-100 shrink-0">
+                        </div>
+                    </div>
+
+                </div>
+
+
+
+            </div>
+        </div>
+
+    </main>
+
+
+
+
+<div id="day-detail-modal"
+        class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-4">
+        
+        <div class="glass-panel w-full max-w-md transform transition-all scale-100 animate-slide-up bg-white/90 flex flex-col max-h-[85vh] rounded-xl shadow-2xl overflow-hidden">
+            
+            <div class="flex justify-between items-center p-6 pb-3 border-b border-gray-100 shrink-0">
+                <div>
+                    <h3 class="text-xl font-bold text-gray-800" id="modal-day-title">Date</h3>
+                    <p class="text-xs text-gray-500">Manage your availability</p>
+                </div>
+                <button onclick="closeModal('day-detail-modal')"
+                    class="text-gray-400 hover:text-gray-600 text-3xl leading-none p-2">&times;</button>
+            </div>
+
+            <div id="modal-sessions-container" class="space-y-3 p-6 py-4 overflow-y-auto custom-scroll flex-1 min-h-0">
+                </div>
+
+            <div class="text-right p-6 pt-3 border-t border-gray-100 shrink-0 bg-white/50 backdrop-blur-sm">
+                <button onclick="closeModal('day-detail-modal')"
+                    class="text-sm text-gray-500 hover:text-gray-800 font-medium px-4 py-2 hover:bg-gray-100 rounded-lg transition">Close</button>
+            </div>
+        </div>
+    </div>
+
+
+
+    <div id="add-staff-modal"
+        class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50">
+        <div class="glass-panel p-6 w-full max-w-lg m-4 animate-slide-up bg-white/90">
+            <h3 id="staff-modal-title" class="text-lg font-bold text-gray-800 mb-4">Add New Invigilator</h3>
+
+            <div class="space-y-3">
+                <input type="hidden" id="stf-edit-index">
+                <input type="text" id="stf-name" placeholder="Full Name" class="w-full p-2 border rounded text-sm">
+                <input type="email" id="stf-email" placeholder="Gmail ID" class="w-full p-2 border rounded text-sm">
+                <input type="text" id="stf-phone" placeholder="WhatsApp (91xxxxx)"
+                    class="w-full p-2 border rounded text-sm">
+
+                <select id="stf-dept" class="w-full p-2 border rounded text-sm bg-white">
+                    <option value="">Select Department...</option>
+                </select>
+
+                <div class="grid grid-cols-2 gap-2">
+                    <div>
+                        <label class="text-xs text-gray-500">Designation</label>
+                        <select id="stf-designation" class="w-full p-2 border rounded text-sm bg-white"></select>
+                    </div>
+                    <div>
+                        <label class="text-xs text-gray-500">Joining Date</label>
+                        <input type="date" id="stf-join" class="w-full p-2 border rounded text-sm">
+                    </div>
+                </div>
+
+                <div id="weekly-availability-section" class="pt-2 border-t border-gray-100 hidden">
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Available Days (Weekly)</label>
+                    <div class="flex flex-wrap gap-3 bg-gray-50 p-2 rounded border border-gray-100"
+                        id="stf-days-container">
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="1" checked> Mon</label>
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="2" checked> Tue</label>
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="3" checked> Wed</label>
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="4" checked> Thu</label>
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="5" checked> Fri</label>
+                        <label class="flex items-center text-xs gap-1 cursor-pointer"><input type="checkbox"
+                                class="stf-day-chk w-3.5 h-3.5 text-indigo-600 rounded" value="6" checked> Sat</label>
+                    </div>
+                    <p class="text-[9px] text-gray-400 mt-1 italic">Unchecking a day excludes the staff from Auto &
+                        Manual allocation on that day.</p>
+                </div>
+            </div>
+
+            <div class="mt-6 flex justify-end gap-2">
+                <button onclick="closeModal('add-staff-modal')"
+                    class="px-4 py-2 text-gray-600 bg-gray-100 rounded text-sm">Cancel</button>
+                <button onclick="saveNewStaff()"
+                    class="px-4 py-2 bg-indigo-600 text-white rounded text-sm font-bold">Save</button>
+            </div>
+        </div>
+    </div>
+
+
+
+
+
+    <div id="role-assignment-modal"
+        class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50">
+        <div class="glass-panel p-6 w-full max-w-md m-4 animate-slide-up bg-white/90">
+            <h3 class="text-lg font-bold text-gray-800 mb-2">Assign Functional Role</h3>
+            <div class="bg-blue-50 p-3 rounded border border-blue-100 mb-4">
+                <span id="role-assign-name" class="font-bold text-gray-800 ml-2">Name</span>
+                <input type="hidden" id="role-assign-index">
+            </div>
+            <div class="space-y-3">
+                <select id="assign-role-select" class="w-full p-2 border rounded text-sm bg-white"></select>
+                <div class="grid grid-cols-2 gap-2">
+                    <input type="date" id="assign-start-date" class="w-full p-2 border rounded text-sm">
+                    <input type="date" id="assign-end-date" class="w-full p-2 border rounded text-sm">
+                </div>
+                <button onclick="saveRoleAssignment()"
+                    class="w-full bg-indigo-600 text-white py-2 rounded text-sm font-bold mt-2">Add Assignment</button>
+            </div>
+            <div class="mt-4 border-t pt-3">
+                <label class="text-xs text-gray-400 uppercase font-bold">History</label>
+                <div id="role-history-list" class="mt-2 space-y-1 max-h-32 overflow-y-auto"></div>
+            </div>
+            <div class="mt-4 text-right">
+                <button onclick="closeModal('role-assignment-modal')"
+                    class="text-gray-500 text-sm hover:underline">Close</button>
+            </div>
+        </div>
+    </div>
+
+
+
+    <div id="unavailable-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md m-4 transition-all transform scale-100">
+            <h3 class="text-lg font-bold text-gray-800 mb-2">Mark Unavailable</h3>
+            <p class="text-xs text-gray-500 mb-4">Please specify the reason.</p>
+            <input type="hidden" id="unav-key"><input type="hidden" id="unav-email">
+            <input type="hidden" id="unav-marked-by" value="Self">
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-xs font-bold text-gray-600 uppercase mb-1">Reason</label>
+                    <select id="unav-reason" class="w-full p-2.5 border rounded-lg text-sm bg-white outline-none"
+                        onchange="toggleUnavDetails()">
+                        <option value="">-- Select --</option>
+                        <option value="CL">CL (Casual Leave)</option>
+                        <option value="Commuted Leave">Commuted Leave</option>
+                        <option value="OD">OD (On Duty)</option>
+                        <option value="DL">DL (Duty Leave)</option>
+                        <option value="Medical">Medical (With CS Permission)</option>
+                    </select>
+                </div>
+                <div id="unav-details-container" class="hidden bg-red-50 p-3 rounded-lg border border-red-100">
+                    <label class="block text-xs font-bold text-red-700 uppercase mb-1">Details Required</label>
+                    <textarea id="unav-details" class="w-full p-2 border border-red-200 rounded text-sm outline-none"
+                        rows="2"></textarea>
+                </div>
+            </div>
+            <div class="mt-6 flex justify-end gap-3">
+                <button onclick="closeModal('unavailable-modal')"
+                    class="px-4 py-2 text-gray-600 bg-gray-100 rounded-lg text-sm">Cancel</button>
+                <button onclick="confirmUnavailable()"
+                    class="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-bold">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="inconvenience-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg m-4">
+            <div class="flex justify-between items-center mb-4 border-b pb-2">
+                <div>
+                    <h3 class="text-lg font-bold text-red-700">Inconvenience Requests</h3>
+                    <p class="text-xs text-gray-500" id="inconvenience-modal-subtitle">Session</p>
+                </div>
+                <button onclick="closeModal('inconvenience-modal')"
+                    class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+            </div>
+            <div id="inconvenience-list" class="space-y-3 max-h-96 overflow-y-auto custom-scroll"></div>
+            <div class="mt-4 text-right border-t pt-3"><button onclick="closeModal('inconvenience-modal')"
+                    class="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg text-sm font-bold">Close</button></div>
+        </div>
+    </div>
+
+
+
+
+ <div id="manual-allocation-modal" class="hidden fixed inset-0 bg-gray-900/60 backdrop-blur-sm flex justify-center items-center z-50 p-2 md:p-6">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-7xl h-[95vh] md:h-[90vh] flex flex-col overflow-hidden border border-gray-100">
+        
+        <!-- Header -->
+        <div class="shrink-0 p-4 md:p-5 border-b border-gray-100 bg-gray-50/50 flex justify-between items-center">
+            <div>
+                <h3 class="text-xl md:text-2xl font-black text-gray-800 tracking-tight flex items-center gap-2">
+                    <svg class="w-6 h-6 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"></path></svg>
+                    Duty Allocation
+                </h3>
+                <p class="text-xs md:text-sm text-gray-500 mt-1 font-medium">Session: <span id="manual-modal-title" class="font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100"></span> &nbsp;|&nbsp; Target: <span id="manual-modal-req" class="font-black text-gray-800">0</span> Staff</p>
+                <div id="manual-lock-msg-container"></div>
+            </div>
+            <div class="flex items-center gap-3">
+                <span id="manual-lock-status-badge" class="px-3 py-1 bg-red-100 text-red-700 border border-red-200 rounded-full text-xs font-bold hidden shadow-sm">🔒 Locked</span>
+                <button onclick="closeModal('manual-allocation-modal')" class="text-gray-400 hover:text-gray-700 hover:bg-gray-200 p-2 rounded-full transition">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+        </div>
+
+        <input type="hidden" id="manual-session-key">
+
+        <!-- Body Grid -->
+        <div class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-0 overflow-hidden bg-gray-100/50">
+            
+            <!-- LEFT PANE: Available Staff (50% Width) -->
+            <div class="flex flex-col bg-white border-r border-gray-200 h-full overflow-hidden">
+                <div class="p-3 border-b border-gray-100 bg-indigo-50/30 shrink-0">
+                    <div class="flex justify-between items-center mb-2">
+                        <h4 class="font-black text-indigo-900 text-xs uppercase tracking-widest">Available Candidates</h4>
+                        <span class="text-[10px] bg-indigo-100 text-indigo-700 px-2 py-0.5 rounded-full font-bold border border-indigo-200">🧠 Ranked by AI</span>
+                    </div>
+                    <div class="relative">
+                        <input type="text" id="manual-staff-search" oninput="filterManualStaff()" placeholder="Search staff names or departments..." class="w-full p-2.5 pl-9 border border-indigo-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition shadow-sm font-medium text-gray-700">
+                        <svg class="w-4 h-4 text-indigo-400 absolute left-3 top-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+                    </div>
+                </div>
+                
+                <div class="flex-1 overflow-y-auto custom-scroll bg-gray-50/50 p-3 lg:p-4">
+                    <div id="manual-available-list" class="grid grid-cols-1 xl:grid-cols-2 gap-3 auto-rows-max">
+                        <!-- JS renders styled 'cards' here -->
+                    </div>
+                    <p id="manual-no-results" class="hidden text-center text-gray-400 text-xs py-8 font-bold">No available candidates match your search.</p>
+                </div>
+            </div>
+
+            <!-- RIGHT PANE: Selected & Unavailable (50% Width) -->
+            <div class="flex flex-col h-full overflow-hidden bg-gray-50/30">
+                
+                <!-- Top Half: Selected Staff -->
+                <div class="flex-1 flex flex-col min-h-[50%] border-b border-gray-200 bg-white shadow-sm">
+                    <div class="p-3 border-b border-gray-100 bg-green-50/40 shrink-0 flex justify-between items-center z-10">
+                        <div class="flex items-center gap-3">
+                            <h4 class="font-black text-green-900 text-xs uppercase tracking-widest">Selected Roster</h4>
+                            <div class="flex items-baseline bg-white px-2.5 py-1 rounded shadow-sm border border-green-200">
+                                <span id="manual-sel-count" class="text-lg font-black text-green-600 leading-none">0</span>
+                                <span class="text-xs font-bold text-gray-400 mx-1">/</span>
+                                <span id="manual-req-count-display" class="text-sm font-black text-gray-700 leading-none">0</span>
+                            </div>
+                        </div>
+                        <button onclick="unselectAllManualStaff()" class="text-[10px] text-red-600 hover:text-white font-bold bg-white hover:bg-red-500 border border-red-200 px-3 py-1.5 rounded-lg transition-colors shadow-sm">
+                            Clear Selection
+                        </button>
+                    </div>
+                    
+                    <div class="flex-1 overflow-y-auto custom-scroll bg-green-50/20 p-3 lg:p-4">
+                        <!-- Upgraded to a responsive grid for perfect card alignment! -->
+                        <div id="manual-selected-list" class="grid grid-cols-1 xl:grid-cols-2 gap-3 auto-rows-max">
+                            <!-- Selected cards map here -->
+                        </div>
+                    </div>
+                </div>
+
+                            <!-- Bottom Half: Unavailable -->
+                <div class="flex-1 min-h-[30%] max-h-[40%] flex flex-col bg-red-50/10">
+                    <div class="p-3 px-4 border-b border-red-100 bg-red-50/60 shrink-0 flex items-center justify-between">
+                        <h4 class="font-black text-red-800 text-[10px] uppercase tracking-widest flex items-center gap-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg> Unavailable / Excused</h4>
+                    </div>
+                    <div class="flex-1 overflow-y-auto custom-scroll p-3 lg:p-4">
+                        <div id="manual-unavailable-list" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 auto-rows-max">
+                            <!-- Cards render here -->
+                        </div>
+                    </div>
+                </div>
+
+                
+                <!-- Closes the Bottom Half Container -->
+
+
+
+            
+            </div>
+            
+        </div>
+
+        <!-- Footer -->
+        <div class="shrink-0 p-4 border-t border-gray-200 bg-white flex justify-end gap-3 rounded-b-2xl z-20 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)]">
+            <button onclick="closeModal('manual-allocation-modal')" class="px-6 py-2.5 bg-gray-100 border border-gray-300 text-gray-700 hover:bg-gray-200 rounded-lg text-sm font-bold transition shadow-sm">Cancel</button>
+            <button id="manual-save-btn" onclick="saveManualAllocation()" class="px-8 py-2.5 bg-indigo-600 text-white rounded-lg text-sm font-bold hover:bg-indigo-700 shadow-md hover:shadow-lg transition block">Save Assignments</button>
+        </div>
+
+    </div>
+</div>
+   
+
+
+
+<div id="role-config-modal" class="hidden fixed inset-0 bg-gray-900/60 backdrop-blur-sm flex justify-center items-center z-50 p-4">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-3xl flex flex-col max-h-[95vh] overflow-hidden border border-gray-100">
+        
+        <!-- Header -->
+        <div class="shrink-0 p-5 px-6 border-b border-gray-100 bg-gray-50/50 flex justify-between items-center">
+            <div>
+                <h3 class="text-xl font-black text-gray-800 tracking-tight">⚙️ Settings & Roles</h3>
+                <p class="text-xs text-gray-500 mt-1 font-medium">Configure duty targets, integrations, and department roles.</p>
+            </div>
+            <button onclick="closeModal('role-config-modal')" class="text-gray-400 hover:text-gray-700 hover:bg-gray-100 p-2 rounded-full transition">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+        </div>
+
+        <!-- Scrollable Body -->
+        <div class="flex-1 overflow-y-auto w-full p-6 space-y-8 custom-scroll">
+            
+            <!-- Section: Duty Targets -->
+            <div>
+                <div class="flex justify-between items-end mb-4 border-b border-gray-100 pb-2">
+                    <h4 class="text-sm font-black text-indigo-900 uppercase tracking-widest flex items-center gap-2">
+                        <svg class="w-4 h-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"></path></svg>
+                        Duty Targets
+                    </h4>
+                    <button id="global-target-lock-btn" onclick="toggleGlobalTargetLock()" class="text-xs bg-gray-100 hover:bg-gray-200 text-gray-600 px-3 py-1 rounded-full font-bold transition flex items-center gap-1 shadow-sm">
+                        🔒 Locked
+                    </button>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <!-- Global -->
+                    <div class="bg-blue-50/50 p-4 rounded-xl border border-blue-100 shadow-sm relative overflow-hidden group hover:border-blue-300 transition">
+                        <div class="absolute -right-4 -top-4 opacity-5 group-hover:opacity-10 transition">
+                            <svg class="w-20 h-20 text-blue-800" fill="currentColor" viewBox="0 0 20 20"><path d="M13 6a3 3 0 11-6 0 3 3 0 016 0zM18 8a2 2 0 11-4 0 2 2 0 014 0zM14 15a4 4 0 00-8 0v3h8v-3zM6 8a2 2 0 11-4 0 2 2 0 014 0zM16 18v-3a5.972 5.972 0 00-.75-2.906A3.005 3.005 0 0119 15v3h-3zM4.75 12.094A5.973 5.973 0 004 15v3H1v-3a3 3 0 013.75-2.906z"></path></svg>
+                        </div>
+                        <label class="block text-xs font-bold text-blue-800 uppercase tracking-wide mb-3">Regular Staff</label>
+                        <div class="flex items-center gap-3">
+                            <input type="number" id="global-duty-target" class="w-20 p-2 border border-blue-200 rounded-lg text-lg text-center font-black text-gray-800 disabled:bg-blue-50/50 disabled:text-gray-400 focus:ring-2 focus:ring-blue-500 outline-none transition" min="0" disabled>
+                            <span class="text-[10px] text-blue-600 leading-tight font-medium">Duties per<br>academic year</span>
+                        </div>
+                    </div>
+
+                    <!-- Guest -->
+                    <div class="bg-yellow-50/50 p-4 rounded-xl border border-yellow-100 shadow-sm relative overflow-hidden group hover:border-yellow-300 transition">
+                        <div class="absolute -right-4 -top-4 opacity-5 group-hover:opacity-10 transition">
+                            <svg class="w-20 h-20 text-yellow-800" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clip-rule="evenodd"></path></svg>
+                        </div>
+                        <label class="block text-xs font-bold text-yellow-800 uppercase tracking-wide mb-3">Guest Staff</label>
+                        <div class="flex items-center gap-3">
+                            <input type="number" id="guest-duty-target" class="w-20 p-2 border border-yellow-200 rounded-lg text-lg text-center font-black text-gray-800 disabled:bg-yellow-50/50 disabled:text-gray-400 focus:ring-2 focus:ring-yellow-500 outline-none transition" min="0" disabled>
+                            <span class="text-[10px] text-yellow-700 leading-tight font-medium">Base target<br>(Scales by days)</span>
+                        </div>
+                    </div>
+
+                    <!-- Vacation -->
+                    <div class="bg-orange-50/50 p-4 rounded-xl border border-orange-100 shadow-sm relative overflow-hidden group hover:border-orange-300 transition">
+                        <div class="absolute -right-4 -top-4 opacity-5 group-hover:opacity-10 transition">
+                            <svg class="w-20 h-20 text-orange-800" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M3.172 5.172a4 4 0 015.656 0L10 6.343l1.172-1.171a4 4 0 115.656 5.656L10 17.657l-6.828-6.829a4 4 0 010-5.656z" clip-rule="evenodd"></path></svg>
+                        </div>
+                        <label class="block text-xs font-bold text-orange-800 uppercase tracking-wide mb-3">Vacation Duty</label>
+                        <div class="flex items-center gap-3">
+                            <input type="number" id="vacation-duty-target" class="w-20 p-2 border border-orange-200 rounded-lg text-lg text-center font-black text-gray-800 disabled:bg-orange-50/50 disabled:text-gray-400 focus:ring-2 focus:ring-orange-500 outline-none transition" min="0" disabled>
+                            <span class="text-[10px] text-orange-700 leading-tight font-medium">Target during<br>vacation window</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Vacation Math Dates -->
+                <div class="mt-4 bg-indigo-50/40 p-5 rounded-xl border border-indigo-100 shadow-sm">
+                    <label class="block text-sm font-bold text-indigo-900 mb-1">Extra Vacation Dates (Algorithm Only)</label>
+                    <p class="text-xs text-indigo-600/80 leading-relaxed mb-4 font-medium">Add dates outside the actual vacation period here to force the Auto-Assigner to treat them as Vacation Duties. <b>(Will not effect Holiday Surrender calculation bounds).</b></p>
+                    
+                    <div class="flex flex-col sm:flex-row gap-3">
+                        <input type="date" id="vacation-math-date-input" class="flex-1 p-2.5 border border-indigo-200 rounded-lg text-sm font-bold focus:ring-2 focus:ring-indigo-500 outline-none text-gray-700 disabled:bg-indigo-50/50 disabled:text-gray-400 disabled:border-gray-200 transition shadow-inner" disabled>
+                        <button id="vacation-math-date-btn" onclick="addVacationMathDate()" class="bg-indigo-600 text-white px-6 py-2.5 rounded-lg text-sm font-bold hover:bg-indigo-700 shadow flex-shrink-0 transition disabled:opacity-50 disabled:cursor-not-allowed" disabled>
+                            + Add Date
+                        </button>
+                    </div>
+                    
+                    <div id="vacation-math-date-list" class="mt-3 flex flex-wrap gap-2 min-h-[48px] max-h-[120px] overflow-y-auto p-3 border border-indigo-100 rounded-lg bg-white/60">
+                        <span class="text-xs text-indigo-400 italic self-center">No extra dates added.</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Section: System Integrations -->
+            <div>
+                <div class="flex justify-between items-end mb-4 border-b border-gray-100 pb-2">
+                    <h4 class="text-sm font-black text-teal-900 uppercase tracking-widest flex items-center gap-2">
+                        <svg class="w-4 h-4 text-teal-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"></path></svg>
+                        System Integrations
+                    </h4>
+                    <button id="email-config-lock-btn" onclick="toggleEmailConfigLock()" class="text-xs bg-gray-100 hover:bg-gray-200 text-gray-600 px-3 py-1 rounded-full font-bold transition flex items-center gap-1 shadow-sm">
+                        🔒 Locked
+                    </button>
+                </div>
+
+                <div class="bg-teal-50/30 p-4 rounded-xl border border-teal-100 shadow-sm group hover:border-teal-300 transition">
+                    <label class="block text-xs font-bold text-teal-800 uppercase tracking-wide mb-2">Google Apps Script URL (Mail Gateway)</label>
+                    <input type="text" id="google-script-url" class="w-full p-2.5 border border-teal-200 rounded-lg text-sm text-gray-700 font-medium disabled:bg-teal-50/50 disabled:text-gray-400 focus:ring-2 focus:ring-teal-500 outline-none transition shadow-inner" placeholder="https://script.google.com/macros/s/..." disabled>
+                </div>
+            </div>
+
+            <!-- Section: Data Tables -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                
+                <!-- Departments -->
+                <div class="flex flex-col h-full bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm hover:shadow-md transition">
+                    <div class="bg-gray-50/80 px-4 py-3 border-b border-gray-200 flex justify-between items-center">
+                        <h4 class="text-sm font-black text-gray-700 tracking-wide uppercase">Departments</h4>
+                        <button id="dept-lock-btn" onclick="toggleDeptLock()" class="text-[10px] bg-white border border-gray-200 text-gray-500 hover:bg-gray-100 px-2.5 py-1 rounded-full font-bold transition">🔒 Lock</button>
+                    </div>
+                    
+                    <div id="dept-list-container" class="flex-1 overflow-y-auto custom-scroll p-4 flex flex-wrap gap-2 bg-gray-50/30 min-h-[120px] max-h-[250px] content-start">
+                        <!-- Populated dynamically -->
+                    </div>
+
+                    <div id="dept-input-row" class="hidden flex-col gap-2 p-3 bg-gray-100 border-t border-gray-200">
+                        <div class="flex gap-2">
+                            <input type="text" id="new-dept-name" placeholder="Code (CS)" class="flex-1 w-0 p-2 border border-gray-300 rounded font-bold text-xs focus:ring-2 focus:ring-gray-400 outline-none">
+                            <input type="email" id="new-dept-email" placeholder="HOD Email" class="flex-[2] w-0 p-2 border border-gray-300 rounded text-xs focus:ring-2 focus:ring-gray-400 outline-none">
+                        </div>
+                        <button onclick="addNewDepartment()" class="w-full bg-gray-800 text-white px-3 py-2 rounded text-xs font-bold hover:bg-gray-700 transition shadow">Add Department</button>
+                    </div>
+                </div>
+
+                <!-- Roles -->
+                <div class="flex flex-col h-full bg-white rounded-xl border border-gray-200 overflow-hidden shadow-sm hover:shadow-md transition">
+                    <div class="bg-indigo-50/50 px-4 py-3 border-b border-indigo-100 flex justify-between items-center">
+                        <h4 class="text-sm font-black text-indigo-800 tracking-wide uppercase">Custom Roles</h4>
+                        <button id="role-lock-btn" onclick="toggleRoleLock()" class="text-[10px] bg-white border border-indigo-200 text-indigo-600 hover:bg-indigo-100 px-2.5 py-1 rounded-full font-bold transition">🔒 Lock</button>
+                    </div>
+
+                    <div id="roles-list-container" class="flex-1 overflow-y-auto custom-scroll p-3 space-y-2 bg-indigo-50/10 min-h-[120px] max-h-[250px]">
+                        <!-- Populated dynamically -->
+                    </div>
+
+                    <div id="role-input-row" class="hidden flex-col gap-2 p-3 bg-indigo-50 border-t border-indigo-100">
+                        <div class="flex gap-2">
+                            <input type="text" id="new-role-name" placeholder="Role Name (Warden)" class="flex-[2] w-0 p-2 border border-indigo-200 rounded font-bold text-xs focus:ring-2 focus:ring-indigo-400 outline-none">
+                            <input type="number" id="new-role-target" placeholder="Target" class="flex-1 w-0 p-2 border border-indigo-200 rounded text-xs font-bold text-center focus:ring-2 focus:ring-indigo-400 outline-none">
+                        </div>
+                        <button onclick="addNewRoleConfig()" class="w-full bg-indigo-600 text-white px-3 py-2 rounded text-xs font-bold hover:bg-indigo-700 transition shadow">Add Role</button>
+                    </div>
+
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Footer -->
+        <div class="shrink-0 p-4 px-6 border-t border-gray-100 bg-gray-50 flex justify-end gap-3 rounded-b-xl">
+            <button onclick="closeModal('role-config-modal')" class="px-6 py-2.5 text-gray-600 bg-white border border-gray-300 rounded-lg text-sm font-bold hover:bg-gray-100 hover:text-gray-900 transition shadow-sm">
+                Cancel
+            </button>
+            <button onclick="saveRoleConfig()" class="px-8 py-2.5 bg-gray-900 text-white rounded-lg text-sm font-bold hover:bg-black shadow-lg hover:shadow-xl transition flex items-center gap-2 group">
+                Save Configuration
+                <svg class="w-4 h-4 text-gray-400 group-hover:text-white transition" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+            </button>
+        </div>
+
+    </div>
+</div>
+
+    
+
+
+    <div id="add-slot-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm m-4">
+            <h3 class="text-lg font-bold text-gray-800 mb-4">Add Invigilation Slot</h3>
+
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Date</label>
+                    <input type="date" id="manual-slot-date"
+                        class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none">
+                </div>
+
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Time</label>
+                    <input type="time" id="manual-slot-time"
+                        class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none">
+                </div>
+
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Required Invigilators</label>
+                    <div class="flex items-center gap-2">
+                        <input type="number" id="manual-slot-req"
+                            class="w-full p-2 border border-gray-300 rounded text-sm font-bold text-center" value="1"
+                            min="1">
+                        <span class="text-xs text-gray-400 whitespace-nowrap">Staff Needed</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-6 flex justify-end gap-2">
+                <button onclick="closeModal('add-slot-modal')"
+                    class="px-4 py-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded text-sm">Cancel</button>
+                <button onclick="saveManualSlot()"
+                    class="px-4 py-2 bg-indigo-600 text-white rounded text-sm font-bold hover:bg-indigo-700 shadow">Add
+                    Slot</button>
+            </div>
+        </div>
+    </div>
+
+
+    <div id="reschedule-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm m-4 border-t-4 border-orange-500">
+            <h3 class="text-lg font-bold text-gray-800 mb-1">🗓️ Reschedule Session</h3>
+            <p class="text-xs text-gray-500 mb-4">Current: <span id="reschedule-current-key"
+                    class="font-bold text-indigo-600"></span></p>
+            <input type="hidden" id="reschedule-old-key">
+
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">New Date</label>
+                    <input type="date" id="reschedule-new-date"
+                        class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-orange-500 outline-none">
+                </div>
+
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">New Time</label>
+                    <input type="time" id="reschedule-new-time"
+                        class="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-orange-500 outline-none">
+                </div>
+
+                <div class="bg-orange-50 p-3 rounded border border-orange-200 text-xs text-orange-800">
+                    <strong>⚠️ Warning:</strong> All assigned invigilators will be moved to the new slot. You will be
+                    prompted to notify them immediately after.
+                </div>
+            </div>
+
+            <div class="mt-6 flex justify-end gap-2">
+                <button onclick="closeModal('reschedule-modal')"
+                    class="px-4 py-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded text-sm">Cancel</button>
+                <button onclick="executeReschedule()"
+                    class="px-4 py-2 bg-orange-600 text-white rounded text-sm font-bold hover:bg-orange-700 shadow">Confirm
+                    & Notify</button>
+            </div>
+        </div>
+    </div>
+
+<!-- ── FACULTY PERIOD REPORT MODAL ─────────────────────────────────── -->
+<div id="faculty-period-modal"
+    class="hidden fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex justify-center items-center z-50 p-4">
+    <div class="bg-white w-full max-w-4xl max-h-[90vh] rounded-xl shadow-2xl flex flex-col overflow-hidden">
+
+        <!-- Header -->
+        <div class="flex justify-between items-center px-6 py-4 border-b border-gray-200 shrink-0">
+            <div>
+                <h3 class="text-lg font-bold text-gray-800">📋 Faculty Period Report</h3>
+                <p class="text-xs text-gray-500">Assignment & unavailability summary for a selected session range</p>
+            </div>
+            <button onclick="closeModal('faculty-period-modal')" class="text-gray-400 hover:text-gray-700 text-3xl leading-none">&times;</button>
+        </div>
+
+        <!-- Filters -->
+        <div class="px-6 py-4 border-b border-gray-100 bg-gray-50 shrink-0">
+            <div class="flex flex-wrap gap-4 items-end">
+                <div class="flex-1 min-w-[180px]">
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase mb-1">From Session</label>
+                    <select id="period-from" class="w-full p-2 border border-gray-300 rounded bg-white text-xs font-medium"></select>
+                </div>
+                <div class="flex-1 min-w-[180px]">
+                    <label class="block text-[10px] font-bold text-gray-500 uppercase mb-1">To Session</label>
+                    <select id="period-to" class="w-full p-2 border border-gray-300 rounded bg-white text-xs font-medium"></select>
+                </div>
+                <button onclick="window.generateFacultyPeriodReport()"
+                    class="bg-teal-600 text-white px-5 py-2 rounded-lg text-xs font-bold hover:bg-teal-700 shadow transition">
+                    Generate Report
+                </button>
+                <button onclick="window.printFacultyPeriodReport()"
+                    class="bg-white border border-gray-300 text-gray-600 px-4 py-2 rounded-lg text-xs font-bold hover:bg-gray-50 shadow transition">
+                    🖨️ Print
+                </button>
+            </div>
+        </div>
+
+        <!-- Table -->
+        <div class="overflow-auto flex-1 custom-scroll">
+            <div id="faculty-period-placeholder" class="text-center py-16 text-gray-400 italic text-sm">
+                Select a date range and click Generate Report.
+            </div>
+            <table id="faculty-period-table" class="hidden min-w-full divide-y divide-gray-200 text-xs">
+                <thead class="bg-gray-50 sticky top-0 z-10">
+                    <tr>
+                        <th class="px-4 py-3 text-left font-bold text-gray-600 uppercase tracking-wider">#</th>
+                        <th class="px-4 py-3 text-left font-bold text-gray-600 uppercase tracking-wider">Name</th>
+                        <th class="px-4 py-3 text-left font-bold text-gray-600 uppercase tracking-wider">Dept</th>
+                        <th class="px-4 py-3 text-center font-bold text-gray-600 uppercase tracking-wider">Assigned/<br>Volunteered</th>
+                        <th class="px-4 py-3 text-left font-bold text-gray-600 uppercase tracking-wider">Sessions Assigned</th>
+                        <th class="px-4 py-3 text-center font-bold text-gray-600 uppercase tracking-wider">Unavailable<br>Days</th>
+                        <th class="px-4 py-3 text-left font-bold text-gray-600 uppercase tracking-wider">Unavailability Dates</th>
+                    </tr>
+                </thead>
+                <tbody id="faculty-period-tbody" class="bg-white divide-y divide-gray-100"></tbody>
+            </table>
+        </div>
+
+        <!-- Footer Summary -->
+        <div id="faculty-period-footer" class="hidden px-6 py-3 bg-gray-50 border-t border-gray-200 text-xs text-gray-500 shrink-0">
+            <span id="faculty-period-summary"></span>
+        </div>
+    </div>
+</div>
+<!-- ── END FACULTY PERIOD REPORT MODAL ──────────────────────────────── -->
+
+
+
+        <div id="norms-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-end sm:items-center z-50 p-0 sm:p-4">
+        <div class="bg-white rounded-t-2xl sm:rounded-xl shadow-2xl w-full max-w-sm sm:m-4 flex flex-col max-h-[85vh]">
+            <div class="shrink-0 px-5 pt-5 pb-3 border-b border-gray-100">
+                <h3 class="text-base font-bold text-gray-800">Duty Calculation Norms</h3>
+                <p class="text-xs text-gray-500 mt-0.5">Reference for duty assignment targets.</p>
+            </div>
+
+            <div class="flex-1 overflow-y-auto custom-scroll px-5 py-4 space-y-3 text-sm">
+
+                <div class="flex justify-between items-center bg-blue-50 p-2.5 rounded border border-blue-100">
+                    <span class="font-bold text-blue-800">Global Default</span>
+                    <span class="font-mono font-bold text-blue-600" id="ref-global-target">2/mo</span>
+                </div>
+                <div>
+                    <div class="text-xs font-bold text-gray-400 uppercase mb-1">Role Specific Targets</div>
+                    <div id="ref-roles-list"
+                        class="space-y-1 border border-gray-100 rounded p-2">
+                    </div>
+                </div>
+                <div class="pt-2">
+                    <div class="text-xs font-bold text-gray-400 uppercase mb-2">⚡ AI Posting Rubrics</div>
+                <div class="space-y-1.5 text-xs">
+                    <div class="flex justify-between items-center bg-gray-50 px-2 py-1.5 rounded border border-gray-100">
+                        <span class="text-gray-600">🟢 Base Score</span>
+                        <span class="font-mono text-gray-800">Pending Duties × 100</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-red-50 px-2 py-1.5 rounded border border-red-100">
+                        <span class="text-red-700">⚠️ Weekly Cap (&gt;3/wk)</span>
+                        <span class="font-mono font-bold text-red-700">−5000</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-red-50 px-2 py-1.5 rounded border border-red-100">
+                        <span class="text-red-700">⚠️ Same Day Duty</span>
+                        <span class="font-mono font-bold text-red-700">−2000</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-orange-50 px-2 py-1.5 rounded border border-orange-100">
+                        <span class="text-orange-700">⚠️ Adjacent Day</span>
+                        <span class="font-mono font-bold text-orange-700">−1000</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-orange-50 px-2 py-1.5 rounded border border-orange-100">
+                        <span class="text-orange-700">⚠️ Dept Saturation (&gt;50%)</span>
+                        <span class="font-mono font-bold text-orange-700">−4000</span>
+                    </div>
+                    <div class="flex justify-between items-center bg-gray-50 px-2 py-1.5 rounded border border-gray-100">
+                        <span class="text-gray-500">• Target Met (tie-breaker)</span>
+                        <span class="font-mono text-gray-500">−50</span>
+                    </div>
+                    <p class="text-[10px] text-gray-400 italic pt-1">Highest score = top priority for assignment.</p>
+                </div>
+            </div>
+
+            <div class="mt-6 text-right">
+             </div> 
+            </div> <!-- This second </div> is CRUCIAL. It closes the flex-1 scroll container! -->
+            
+            <div class="shrink-0 px-5 py-4 border-t border-gray-100">
+                <button onclick="closeModal('norms-modal')"
+                    class="w-full px-4 py-2.5 bg-gray-100 text-gray-700 rounded-lg text-sm font-bold hover:bg-gray-200 transition">Close</button>
+            </div>
+        </div>
+    </div>
+    <div id="completed-duties-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm m-4">
+            <div class="flex justify-between items-center mb-4 border-b pb-3">
+                <div>
+                    <h3 class="text-lg font-bold text-green-800">Duty History</h3>
+                    <p class="text-xs text-gray-500">Verified Attendance Records</p>
+                </div>
+                <button onclick="closeModal('completed-duties-modal')"
+                    class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+            </div>
+
+            <div id="completed-duties-list" class="space-y-2 max-h-80 overflow-y-auto custom-scroll p-1">
+            </div>
+
+            <div class="mt-4 text-right pt-2 border-t border-gray-100">
+                <button onclick="closeModal('completed-duties-modal')"
+                    class="text-sm text-gray-500 hover:underline">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom Email Modal -->
+    <div id="custom-email-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg m-4 max-h-[90vh] overflow-y-auto custom-scroll">
+            <div class="flex justify-between items-center mb-4 border-b pb-3">
+                <h3 class="text-lg font-bold text-gray-800 flex items-center gap-2"><span>✉️</span> Send Custom Email</h3>
+                <button onclick="closeModal('custom-email-modal')" class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+            </div>
+            
+            <div class="space-y-4">
+                <!-- Targets -->
+                <div class="bg-gray-50 p-4 rounded-lg border border-gray-200">
+                    <label class="block text-xs font-bold text-gray-700 uppercase mb-3 border-b border-gray-200 pb-2">Select Recipients</label>
+                    <div class="space-y-3">
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" id="email-target-hods" class="rounded text-indigo-600 w-4 h-4 cursor-pointer focus:ring-indigo-500">
+                            <span class="text-sm font-medium text-gray-800">All Department Heads (HoDs)</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" id="email-target-faculty" class="rounded text-indigo-600 w-4 h-4 cursor-pointer focus:ring-indigo-500">
+                            <span class="text-sm font-medium text-gray-800">All Faculty Members</span>
+                        </label>
+                        <div class="border-t border-gray-200 pt-3 mt-1">
+                            <label class="flex items-center gap-2 cursor-pointer mb-2">
+                                <input type="checkbox" id="email-target-specific-dept" onchange="toggleSpecificDeptDropdown()" class="rounded text-indigo-600 w-4 h-4 cursor-pointer focus:ring-indigo-500">
+                                <span class="text-sm font-medium text-gray-800">Faculty & HoD of Specific Department(s)</span>
+                            </label>
+                            <div id="email-specific-dept-container" class="hidden pl-6">
+                                <div id="email-specific-dept-list" class="w-full border border-gray-300 rounded p-2 h-32 overflow-y-auto custom-scroll space-y-1 bg-white">
+                                    <!-- Checkboxes Populated dynamically -->
+                                </div>
+                            </div>
+
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Message -->
+                <div>
+                    <label class="block text-[10px] font-bold text-gray-400 uppercase mb-1">Subject</label>
+                    <input type="text" id="custom-email-subject" class="w-full border border-gray-300 px-3 py-2 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="Important Update: Exam Duty...">
+                </div>
+                <div>
+                    <label class="block text-[10px] font-bold text-gray-400 uppercase mb-1">Message Body</label>
+                    <textarea id="custom-email-body" rows="6" class="w-full border border-gray-300 px-3 py-2 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none custom-scroll" placeholder="Type your message here..."></textarea>
+                </div>
+
+                <button id="btn-send-custom-email" onclick="sendCustomEmail()" class="w-full bg-indigo-600 text-white py-2.5 rounded font-bold hover:bg-indigo-700 shadow-sm transition flex items-center justify-center gap-2">
+                    <span>📤</span> Send Message
+                </button>
+            </div>
+        </div>
+    </div>
+
+
+    
+    <!-- Professional Dept Edit Modal -->
+    <div id="dept-edit-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm m-4">
+            <div class="flex justify-between items-center mb-4 border-b pb-3">
+                <h3 class="text-lg font-bold text-gray-800">Edit Department</h3>
+                <button onclick="closeModal('dept-edit-modal')" class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+            </div>
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-[10px] font-bold text-gray-400 uppercase mb-1">Department Name</label>
+                    <input type="text" id="edit-dept-name" disabled class="w-full bg-gray-50 border border-gray-200 px-3 py-2 rounded text-sm text-gray-500">
+                </div>
+                <div>
+                    <label class="block text-[10px] font-bold text-gray-400 uppercase mb-1">HOD Email Address</label>
+                    <input type="email" id="edit-dept-email" class="w-full border border-gray-300 px-3 py-2 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="hod@college.com">
+                </div>
+                <button onclick="saveDepartmentEdit()" class="w-full bg-indigo-600 text-white py-2 rounded font-bold hover:bg-indigo-700 transition shadow-md">Update Department</button>
+            </div>
+        </div>
+    </div>
+
+
+    
+    <div id="notification-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-2xl m-4 flex flex-col max-h-[90vh]">
+            <div class="flex justify-between items-center mb-4 border-b pb-3 shrink-0">
+                <div>
+                    <h3 class="text-xl font-bold text-gray-800" id="notif-modal-title">Notification Center</h3>
+                    <p class="text-xs text-gray-500" id="notif-modal-subtitle">Select faculty to notify.</p>
+                </div>
+                <button onclick="closeModal('notification-modal')"
+                    class="text-gray-400 hover:text-gray-600 text-2xl">&times;</button>
+            </div>
+
+            <div class="bg-green-50 p-3 rounded border border-green-100 mb-4 shrink-0">
+                <p class="text-[10px] font-bold text-green-800 uppercase mb-1">Message Preview Format:</p>
+                <div id="notif-message-preview"
+                    class="text-xs text-gray-600 italic font-mono whitespace-pre-wrap max-h-20 overflow-y-auto custom-scroll">
+                </div>
+            </div>
+
+            <div id="notif-list-container" class="flex-1 overflow-y-auto custom-scroll space-y-2 p-1">
+            </div>
+
+            <div class="mt-4 pt-3 border-t border-gray-200 flex justify-end shrink-0">
+                <button onclick="closeModal('notification-modal')"
+                    class="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg text-sm font-bold hover:bg-gray-200">Close</button>
+            </div>
+        </div>
+    </div>
+
+
+    <!-- 📥 DOWNLOAD REGISTER MODAL -->
+    <div id="download-register-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4 z-[60] backdrop-blur-sm">
+        
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-sm transform scale-95 transition-transform duration-300 p-6">
+            <!-- Header -->
+            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-3">
+                <div class="flex items-center gap-3 text-green-600">
+                    <div class="p-2 bg-green-50 rounded-lg">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                        </svg>
+                    </div>
+                    <h3 class="text-xl font-bold">Download Register</h3>
+                </div>
+                <button onclick="closeModal('download-register-modal')" class="text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full p-1 transition-colors">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+
+            <!-- Body -->
+            <div class="mb-5">
+                <label class="block text-sm font-semibold text-gray-700 mb-2">Select Academic Year:</label>
+                <select id="download-register-ay-select" class="w-full border border-gray-300 rounded p-2 focus:ring-2 focus:ring-green-500 focus:border-green-500 text-gray-800 bg-white">
+                    <!-- Options populated via JS -->
+                </select>
+            </div>
+
+            <!-- Footer -->
+            <div class="flex justify-end gap-3 mt-4 pt-4 border-t border-gray-100">
+                <button onclick="closeModal('download-register-modal')" class="px-5 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition-colors">
+                    Cancel
+                </button>
+                <button onclick="executeDownloadAttendanceCSV()" class="px-5 py-2 text-sm font-bold text-white bg-green-600 hover:bg-green-700 rounded-lg shadow-sm hover:shadow transition-all flex items-center gap-2">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
+                    </svg>
+                    Download
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 📦 MANAGE HISTORICAL DATA MODAL -->
+    <div id="historical-data-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4 z-[60] backdrop-blur-sm">
+        
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-md transform scale-95 transition-transform duration-300 p-6">
+            <!-- Header -->
+            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-3">
+                <div class="flex items-center gap-3 text-red-600">
+                    <div class="p-2 bg-red-50 rounded-lg">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+                        </svg>
+                    </div>
+                    <h3 class="text-xl font-bold">Manage Historical Data</h3>
+                </div>
+                <button onclick="closeModal('historical-data-modal')" class="text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full p-1 transition-colors">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+
+            <!-- Body -->
+            <div class="mb-5">
+                <div class="bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-lg text-sm mb-4">
+                    <strong>⚠️ WARNING:</strong> Deleting an Academic Year is permanent. All duties, attendance slots, and records for that specific year will be erased from the cloud.
+                </div>
+
+                <label class="block text-sm font-semibold text-gray-700 mb-1">Select Academic Year to Delete:</label>
+                <select id="historical-ay-select" class="w-full border border-gray-300 rounded p-2 focus:ring-2 focus:ring-red-500 focus:border-red-500 text-gray-800 bg-white">
+                    <!-- Options populated via JS -->
+                </select>
+                <p class="text-xs text-gray-500 mt-2">Note: The current Academic Year is protected and cannot be deleted here.</p>
+            </div>
+
+            <!-- Footer -->
+            <div class="flex justify-end gap-3 mt-4 pt-4 border-t border-gray-100">
+                <button onclick="closeModal('historical-data-modal')" class="px-5 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition-colors">
+                    Cancel
+                </button>
+                <button onclick="confirmDeleteHistoricalData()" class="px-5 py-2 text-sm font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-sm hover:shadow transition-all flex items-center gap-2">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+                    </svg>
+                    Surgically Delete
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <div id="staff-conflict-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-md m-4">
+            <h3 class="text-lg font-bold text-gray-800 mb-2">Data Upload Options</h3>
+
+            <div class="bg-blue-50 p-3 rounded border border-blue-100 text-sm text-blue-800 mb-4">
+                <p><strong>System Data:</strong> <span id="staff-existing-count">0</span> records</p>
+                <p><strong>New CSV Data:</strong> <span id="staff-new-count">0</span> records</p>
+                <hr class="my-2 border-blue-200">
+                <p class="font-bold">Found <span id="staff-unique-count">0</span> new unique staff members.</p>
+            </div>
+
+            <div class="space-y-3">
+                <button id="btn-staff-merge"
+                    class="w-full bg-green-600 text-white py-2 rounded font-bold hover:bg-green-700 shadow-sm">
+                    ✅ Merge (Add Only New)
+                </button>
+
+                <button id="btn-staff-replace"
+                    class="w-full bg-white border-2 border-red-100 text-red-600 py-2 rounded font-bold hover:bg-red-50 hover:border-red-200">
+                    ⚠️ Replace All Data
+                </button>
+
+                <button onclick="closeModal('staff-conflict-modal')"
+                    class="w-full bg-gray-100 text-gray-600 py-2 rounded font-bold hover:bg-gray-200">
+                    Cancel
+                </button>
+            </div>
+        </div>
+    </div>
+    <div id="att-conflict-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-md m-4">
+            <h3 class="text-lg font-bold text-gray-800 mb-2">Attendance Upload Options</h3>
+
+            <div class="bg-purple-50 p-3 rounded border border-purple-100 text-sm text-purple-900 mb-4">
+                <p><strong>CSV Records Found:</strong> <span id="att-csv-count">0</span></p>
+                <p><strong>Sessions Affected:</strong> <span id="att-session-count">0</span></p>
+                <hr class="my-2 border-purple-200">
+                <p class="text-xs text-gray-600 mb-1">
+                    <strong>Merge:</strong> Adds new people from CSV to existing attendance lists.<br>
+                    <strong>Replace:</strong> Overwrites attendance lists for these sessions with CSV data.
+                </p>
+            </div>
+
+            <div class="space-y-3">
+                <button id="btn-att-merge"
+                    class="w-full bg-green-600 text-white py-2 rounded font-bold hover:bg-green-700 shadow-sm">
+                    ✅ Merge (Add Missing Only)
+                </button>
+
+                <button id="btn-att-replace"
+                    class="w-full bg-white border-2 border-red-100 text-red-600 py-2 rounded font-bold hover:bg-red-50 hover:border-red-200">
+                    ⚠️ Replace Lists (Overwrite)
+                </button>
+
+                <button onclick="closeModal('att-conflict-modal')"
+                    class="w-full bg-gray-100 text-gray-600 py-2 rounded font-bold hover:bg-gray-200">
+                    Cancel
+                </button>
+            </div>
+        </div>
+    </div>
+
+
+    <div id="help-modal"
+        class="hidden fixed inset-0 bg-gray-900/60 flex justify-center items-center z-50 p-4 backdrop-blur-sm transition-opacity">
+        <div
+            class="bg-white w-full max-w-3xl max-h-[90vh] rounded-xl shadow-2xl flex flex-col overflow-hidden transform transition-all">
+
+            <div class="flex justify-between items-center p-4 border-b border-gray-100 bg-white shrink-0">
+                <div>
+                    <h3 class="text-lg font-bold text-gray-800 flex items-center gap-2">
+                        <span
+                            class="bg-indigo-100 text-indigo-600 w-8 h-8 rounded-full flex items-center justify-center text-lg">💡</span>
+                        Help & Guidelines
+                    </h3>
+                    <p class="text-xs text-gray-500 ml-10 -mt-1">App Guide & Exam Rules / നിർദ്ദേശങ്ങൾ</p>
+                </div>
+                <button onclick="closeModal('help-modal')"
+                    class="bg-gray-100 text-gray-500 hover:text-gray-800 p-2 rounded-full transition">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="p-4 sm:p-6 overflow-y-auto custom-scroll bg-gray-50/50 space-y-8">
+
+                <div>
+                    <div class="flex items-center gap-2 mb-4">
+                        <span class="text-xs font-bold text-gray-400 uppercase tracking-widest">Part A: App
+                            Instructions</span>
+                        <span class="h-px flex-1 bg-gray-200"></span>
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div class="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
+                            <h4 class="text-xs font-bold text-indigo-600 uppercase mb-2 flex items-center gap-1">
+                                <span class="w-1.5 h-1.5 rounded-full bg-indigo-600"></span> How to Use
+                            </h4>
+                            <ul class="space-y-2 text-xs text-gray-600 leading-relaxed">
+                                <li><b>1. Calendar:</b> <span class="text-blue-600 font-bold">Blue</span>=Your Duty,
+                                    <span class="text-green-600 font-bold">Green</span>=Vacancy.
+                                </li>
+                                <li><b>2. Volunteer:</b> Click a Green date → "Volunteer".</li>
+                                <li><b>3. Leave:</b> Click a date → "Mark Unavailable". (Cannot mark leave if assigned;
+                                    use Exchange).</li>
+                                <li><b>4. Exchange:</b> Click your Blue slot → "Post for Exchange". You remain
+                                    responsible until accepted.</li>
+                            </ul>
+                        </div>
+
+                        <div class="bg-white p-4 rounded-xl border border-gray-200 shadow-sm font-malayalam">
+                            <h4 class="text-xs font-bold text-indigo-600 uppercase mb-2 flex items-center gap-1">
+                                <span class="w-1.5 h-1.5 rounded-full bg-indigo-600"></span> ഉപയോഗക്രമം
+                            </h4>
+                            <ul class="space-y-2 text-xs text-gray-600 leading-relaxed">
+                                <li><b>1. കലണ്ടർ:</b> <span class="text-blue-600 font-bold">നീല</span>=ഡ്യൂട്ടി ഉണ്ട്,
+                                    <span class="text-green-600 font-bold">പച്ച</span>=ഒഴിവുണ്ട്.
+                                </li>
+                                <li><b>2. ഡ്യൂട്ടി എടുക്കാൻ:</b> പച്ച തീയതി ക്ലിക്ക് ചെയ്ത് "Volunteer" ചെയ്യുക.</li>
+                                <li><b>3. അവധി:</b> തീയതി ക്ലിക്ക് ചെയ്ത് "Mark Unavailable" നൽകുക. (ഡ്യൂട്ടി ഉണ്ടെങ്കിൽ
+                                    ലീവ് പറ്റില്ല, പകരം Exchange ചെയ്യണം).</li>
+                                <li><b>4. കൈമാറ്റം:</b> സ്ലോട്ടിൽ ക്ലിക്ക് ചെയ്ത് "Post for Exchange" ചെയ്യുക.</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="font-malayalam">
+                    <div class="flex items-center gap-2 mb-4">
+                        <span class="text-xs font-bold text-gray-400 uppercase tracking-widest">Part B: Official
+                            Rules</span>
+                        <span class="h-px flex-1 bg-gray-200"></span>
+                    </div>
+
+                    <div class="bg-white p-5 rounded-xl border border-indigo-100 shadow-sm ring-1 ring-indigo-50">
+                        <h3
+                            class="text-base font-bold text-indigo-900 mb-4 flex items-center gap-2 pb-3 border-b border-gray-100">
+                            <span class="text-xl">📜</span> ഇന്‍വിജിലേഷന്‍ ഡ്യൂട്ടി: പൊതു നിര്‍ദ്ദേശങ്ങൾ
+                        </h3>
+
+                        <p
+                            class="bg-blue-50 p-3 rounded-lg border border-blue-100 text-blue-900 text-xs leading-relaxed mb-5">
+                            യുജിസി റെഗുലേഷൻ/കോടതി വിധികൾ പ്രകാരം പരീക്ഷാ ജോലി അധ്യാപകരുടെ ഡ്യൂട്ടിയുടെ ഭാഗമാണ് (Part of
+                            Duty).
+                            അസൗകര്യങ്ങൾ ഉണ്ടെങ്കിൽ സ്വയം പകരം സംവിധാനം ഏർപ്പെടുത്തി ചീഫ് സൂപ്രണ്ടിനെയോ SAS-നെയോ
+                            അറിയിക്കുക.
+                        </p>
+
+                        <div class="space-y-6 text-sm text-gray-700 leading-relaxed">
+
+                            <div>
+                                <h5 class="font-bold text-gray-900 mb-2 flex items-center gap-2 text-sm">
+                                    <span
+                                        class="bg-gray-100 text-gray-600 w-5 h-5 rounded flex items-center justify-center text-xs">1</span>
+                                    പരീക്ഷ തുടങ്ങുന്നതിന് മുൻപ്
+                                </h5>
+                                <ul
+                                    class="list-disc list-inside pl-1 space-y-1 text-xs sm:text-sm text-gray-600 marker:text-gray-300">
+                                    <li><b class="text-gray-900">30 മിനിറ്റ് മുൻപ്</b> ഓഫീസിൽ ഹാജരായി സാമഗ്രികൾ
+                                        കൈപ്പറ്റുക.</li>
+                                    <li>പ്രത്യേക നിർദ്ദേശങ്ങൾ ശ്രദ്ധിക്കുക. ബുക്ക്‌ലെറ്റുകളും ചോദ്യപേപ്പറും എണ്ണി
+                                        തിട്ടപ്പെടുത്തുക.</li>
+                                    <li>RNBB-യിൽ (Attendance Sheet) രജിസ്റ്റർ നമ്പറുകൾ രേഖപ്പെടുത്തുക.</li>
+                                    <li><b class="text-gray-900">10 മിനിറ്റ് മുൻപ്</b> പരീക്ഷാ ഹാളിൽ എത്തുക.</li>
+                                </ul>
+                            </div>
+
+                            <div>
+                                <h5 class="font-bold text-gray-900 mb-2 flex items-center gap-2 text-sm">
+                                    <span
+                                        class="bg-gray-100 text-gray-600 w-5 h-5 rounded flex items-center justify-center text-xs">2</span>
+                                    ഹാളിലെ നടപടിക്രമങ്ങൾ
+                                </h5>
+                                <ul
+                                    class="list-disc list-inside pl-1 space-y-1 text-xs sm:text-sm text-gray-600 marker:text-gray-300">
+                                    <li>അനുവദിക്കപ്പെട്ട കുട്ടികൾ തന്നെയല്ലേ സീറ്റിൽ എന്ന് ഉറപ്പുവരുത്തുക.</li>
+                                    <li>പുസ്തകം, പേപ്പർ, മൊബൈൽ ഫോൺ എന്നിവ മാറ്റിവെപ്പിക്കുക.</li>
+                                    <li>ബുക്ക്‌ലെറ്റിൽ രജിസ്റ്റർ നമ്പർ, ചോദ്യപേപ്പർ കോഡ് എന്നിവ കൃത്യമാണെന്ന്
+                                        ഉറപ്പാക്കിയ ശേഷം മാത്രം ഒപ്പിടുക.</li>
+                                </ul>
+                            </div>
+
+                            <div class="bg-red-50 p-3 rounded-lg border border-red-100 my-4">
+                                <h5 class="font-bold text-red-700 text-sm mb-2 flex items-center gap-2">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                                    </svg>
+                                    ശ്രദ്ധിക്കുക: അബ്സെന്റീസ് മാർക്കിംഗ്
+                                </h5>
+                                <ul
+                                    class="list-disc list-inside pl-1 space-y-1.5 text-xs sm:text-sm text-red-800 marker:text-red-300">
+                                    <li>പരീക്ഷ തുടങ്ങി <b class="underline">30 മിനിറ്റിന് ശേഷം</b> മാത്രം Absent
+                                        രേഖപ്പെടുത്തുക (ചുവന്ന മഷിയിൽ).</li>
+                                    <li>കുട്ടികൾ ഹാളിൽ ഇല്ല എന്ന് ഉറപ്പുവരുത്തുക (പിഴ: <b>₹5000</b>).</li>
+                                    <li>ആബ്സെന്റ് ആയവരുടെ QP Code അതിനായുള്ള കോളത്തിൽ രേഖപ്പെടുത്തുക.</li>
+                                </ul>
+                            </div>
+
+                            <div>
+                                <h5 class="font-bold text-gray-900 mb-2 flex items-center gap-2 text-sm">
+                                    <span
+                                        class="bg-gray-100 text-gray-600 w-5 h-5 rounded flex items-center justify-center text-xs">3</span>
+                                    പരീക്ഷാ സമയത്തും അവസാനവും
+                                </h5>
+                                <ul
+                                    class="list-disc list-inside pl-1 space-y-1 text-xs sm:text-sm text-gray-600 marker:text-gray-300">
+                                    <li>ഹാളിൽ പൂർണ്ണ നിശബ്ദത പാലിക്കുക. ഫോൺ Silent Mode-ൽ സൂക്ഷിക്കുക.</li>
+                                    <li>ക്രമക്കേടുകൾ കണ്ടാൽ തെളിവ് സഹിതം റിപ്പോർട്ട് ചെയ്യുക.</li>
+                                    <li>ഒരു മണിക്കൂറിന് ശേഷം മാത്രമേ കുട്ടികളെ പുറത്തുവിടാവൂ.</li>
+                                    <li>ഭിന്നശേഷിക്കാർക്ക് മണിക്കൂറിന് 20 മിനിറ്റ് അധിക സമയം നൽകുക.</li>
+                                </ul>
+                            </div>
+
+                            <div class="bg-gray-50 p-3 rounded-lg border border-gray-200">
+                                <h6 class="font-bold text-gray-700 text-xs mb-2">തിരികെ ഏൽപ്പിക്കുമ്പോൾ (Submission):
+                                </h6>
+                                <p class="text-xs text-gray-500 mb-3">അക്കൗണ്ട് ക്ലോസ് ചെയ്ത്, പേരെഴുതി ഒപ്പിട്ട് 5
+                                    മിനിറ്റിനുള്ളിൽ ഏൽപ്പിക്കുക.</p>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                                    <div class="bg-white p-2 rounded border border-gray-100 shadow-sm">
+                                        <span class="block font-bold text-indigo-600 mb-0.5">Barcode ഉള്ളവ:</span>
+                                        QP Code അടിസ്ഥാനത്തിൽ തരംതിരിക്കുക.
+                                    </div>
+                                    <div class="bg-white p-2 rounded border border-gray-100 shadow-sm">
+                                        <span class="block font-bold text-indigo-600 mb-0.5">Barcode ഇല്ലാത്തവ:</span>
+                                        Register Number ക്രമത്തിൽ അടുക്കുക.
+                                    </div>
+                                </div>
+                            </div>
+
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+            <div class="p-4 border-t border-gray-200 bg-white shrink-0 flex justify-end">
+                <button onclick="closeModal('help-modal')"
+                    class="bg-gray-800 text-white px-6 py-2.5 rounded-lg text-sm font-bold hover:bg-gray-900 shadow-sm transition transform active:scale-95 w-full sm:w-auto">
+                    Close Guide
+                </button>
+            </div>
+        </div>
+    </div>
+
+
+
+    <div id="hod-monitor-modal"
+        class="hidden fixed inset-0 bg-gray-900/60 flex justify-center items-center z-50 p-4 backdrop-blur-sm transition-opacity">
+        <div
+            class="bg-white w-full max-w-4xl max-h-[90vh] rounded-xl shadow-2xl flex flex-col overflow-hidden transform transition-all">
+
+            <div class="flex justify-between items-center p-4 border-b border-gray-100 bg-white shrink-0">
+                <div>
+                    <h3 class="text-lg font-bold text-gray-800 flex items-center gap-2">
+                        <span
+                            class="bg-purple-100 text-purple-600 w-8 h-8 rounded-full flex items-center justify-center text-lg">👁️</span>
+                        Department Monitor
+                    </h3>
+                    <p class="text-xs text-gray-500 ml-10 -mt-1" id="hod-dept-name">Department Overview</p>
+                </div>
+                <button onclick="closeModal('hod-monitor-modal')"
+                    class="bg-gray-100 text-gray-500 hover:text-gray-800 p-2 rounded-full transition">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div id="hod-monitor-list" class="p-4 sm:p-6 overflow-y-auto custom-scroll bg-gray-50/50 space-y-4">
+            </div>
+
+            <div class="p-4 border-t border-gray-200 bg-white shrink-0 flex justify-end">
+                <button onclick="closeModal('hod-monitor-modal')"
+                    class="bg-gray-800 text-white px-6 py-2.5 rounded-lg text-sm font-bold hover:bg-gray-900 shadow-sm transition">Close
+                    Monitor</button>
+            </div>
+        </div>
+    </div>
+
+
+
+    <!-- Principal / Executive Faculty Monitor Modal -->
+    <div id="principal-monitor-modal"
+        onclick="if(event.target === this) closeModal('principal-monitor-modal')"
+        class="hidden fixed inset-0 bg-gray-900/70 flex justify-center items-end sm:items-center z-50 p-0 sm:p-4 md:p-6 backdrop-blur-sm transition-opacity overflow-hidden"
+        style="touch-action: pan-y;">
+        <div
+            class="bg-white w-full max-w-full sm:max-w-3xl md:max-w-4xl lg:max-w-5xl h-[92dvh] max-h-[92dvh] sm:h-[88vh] sm:max-h-[840px] rounded-t-2xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden transform transition-all border border-gray-200/80 mx-auto"
+            style="box-sizing: border-box;">
+
+            <!-- Compartment 1: Modal Header (Fixed, shrink-0) -->
+            <div class="flex justify-between items-center px-3 sm:px-5 py-2 sm:py-2.5 border-b border-gray-100 bg-gradient-to-r from-emerald-50 via-teal-50/50 to-white shrink-0 overflow-hidden">
+                <div class="flex items-center gap-2 min-w-0 flex-1 mr-2">
+                    <div class="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center text-xs sm:text-sm shadow-2xs shrink-0">
+                        🏛️
+                    </div>
+                    <div class="min-w-0 flex-1">
+                        <h3 class="text-xs sm:text-sm font-extrabold text-gray-900 flex items-center gap-1.5 truncate">
+                            <span>Principal Monitor</span>
+                            <span class="hidden sm:inline-block text-[9px] font-bold uppercase tracking-wider bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded-full border border-emerald-200 shrink-0">Institution-Wide</span>
+                        </h3>
+                        <p class="text-[10px] text-gray-500 truncate" id="principal-monitor-subtitle">All Faculty Duty Allocations & Leaves</p>
+                    </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button onclick="printPrincipalMonitorReport()"
+                        class="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1 rounded-lg text-[11px] font-bold transition flex items-center gap-1 shadow-2xs"
+                        title="Print or Save PDF of Consolidated Report">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                        </svg>
+                        <span class="hidden sm:inline">Print</span>
+                    </button>
+                    <button onclick="closeModal('principal-monitor-modal')"
+                        class="bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-800 w-7 h-7 rounded-full transition flex items-center justify-center shrink-0"
+                        title="Close Monitor">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Compartment 2: Control Panel (Filters & KPIs, Fixed, shrink-0) -->
+            <div class="px-2.5 sm:px-5 py-2 bg-gray-50/90 border-b border-gray-200/80 shrink-0 space-y-1.5 overflow-hidden">
+                <!-- Row 1: Search & Tabs -->
+                <div class="flex items-center gap-1.5 sm:gap-2">
+                    <div class="relative flex-1 min-w-0">
+                        <span class="absolute inset-y-0 left-0 pl-2 flex items-center pointer-events-none text-gray-400 text-[11px]">🔍</span>
+                        <input id="principal-search-filter" oninput="filterPrincipalMonitor()" type="text"
+                            placeholder="Search faculty, dept, reason..."
+                            class="w-full text-[11px] border border-gray-200 rounded-lg pl-6 pr-2 py-1 bg-white text-gray-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none placeholder-gray-400 shadow-2xs" />
+                    </div>
+
+                    <div class="inline-flex rounded-lg border border-gray-200 bg-white p-0.5 shadow-2xs shrink-0">
+                        <button id="btn-principal-tab-schedule" onclick="switchPrincipalMonitorTab('schedule')"
+                            class="px-2 py-0.5 text-[10px] sm:text-[11px] font-bold rounded-md bg-emerald-600 text-white transition">
+                            📅 Schedule
+                        </button>
+                        <button id="btn-principal-tab-dept" onclick="switchPrincipalMonitorTab('dept')"
+                            class="px-2 py-0.5 text-[10px] sm:text-[11px] font-bold rounded-md text-gray-600 hover:text-gray-900 transition">
+                            📊 Depts
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Row 2: 3-Column Dropdowns Grid (Balanced on PC and mobile, 0 blowout) -->
+                <div class="grid grid-cols-3 gap-1.5 sm:gap-3 overflow-hidden">
+                    <!-- Dept Filter -->
+                    <div class="min-w-0 overflow-hidden flex flex-col gap-0.5">
+                        <label for="principal-dept-filter" class="text-[8px] sm:text-[10px] font-extrabold text-gray-400 uppercase tracking-tight truncate">Dept</label>
+                        <select id="principal-dept-filter" onchange="filterPrincipalMonitor()"
+                            class="w-full text-[10px] sm:text-xs font-semibold border border-gray-200 rounded-md px-1.5 py-1 bg-white text-gray-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none shadow-2xs truncate"
+                            style="min-width: 0; max-width: 100%;">
+                            <option value="ALL">All Depts</option>
+                        </select>
+                    </div>
+
+                    <!-- Status Filter -->
+                    <div class="min-w-0 overflow-hidden flex flex-col gap-0.5">
+                        <label for="principal-status-filter" class="text-[8px] sm:text-[10px] font-extrabold text-gray-400 uppercase tracking-tight truncate">Type</label>
+                        <select id="principal-status-filter" onchange="filterPrincipalMonitor()"
+                            class="w-full text-[10px] sm:text-xs font-semibold border border-gray-200 rounded-md px-1.5 py-1 bg-white text-gray-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none shadow-2xs truncate"
+                            style="min-width: 0; max-width: 100%;">
+                            <option value="ALL">All Records</option>
+                            <option value="DUTIES">Duties</option>
+                            <option value="RELIEF">Relief</option>
+                            <option value="UNAVAILABLE">Leaves</option>
+                        </select>
+                    </div>
+
+                    <!-- Time Window -->
+                    <div class="min-w-0 overflow-hidden flex flex-col gap-0.5">
+                        <label for="principal-time-filter" class="text-[8px] sm:text-[10px] font-extrabold text-gray-400 uppercase tracking-tight truncate">When</label>
+                        <select id="principal-time-filter" onchange="filterPrincipalMonitor()"
+                            class="w-full text-[10px] sm:text-xs font-semibold border border-gray-200 rounded-md px-1.5 py-1 bg-white text-gray-800 focus:ring-2 focus:ring-emerald-500 focus:outline-none shadow-2xs truncate"
+                            style="min-width: 0; max-width: 100%;">
+                            <option value="UPCOMING">Upcoming</option>
+                            <option value="WEEK">7 Days</option>
+                            <option value="MONTH">30 Days</option>
+                            <option value="ALL">All Dates</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Row 3: KPI Metrics Strip (5 Cute Equal Columns) -->
+                <div class="grid grid-cols-5 gap-1 sm:gap-2 pt-1 border-t border-gray-200/60 overflow-hidden">
+                    <div class="bg-white px-1 py-0.5 sm:px-2.5 sm:py-1 rounded-md border border-gray-200 shadow-2xs text-center min-w-0 overflow-hidden">
+                        <span class="block text-[7px] sm:text-[10px] font-bold text-gray-400 uppercase tracking-tight truncate">Staff</span>
+                        <span id="kpi-principal-faculty" class="block text-[10px] sm:text-sm font-black text-gray-800 truncate">0</span>
+                    </div>
+                    <div class="bg-white px-1 py-0.5 sm:px-2.5 sm:py-1 rounded-md border border-gray-200 shadow-2xs text-center min-w-0 overflow-hidden">
+                        <span class="block text-[7px] sm:text-[10px] font-bold text-gray-400 uppercase tracking-tight truncate">Days</span>
+                        <span id="kpi-principal-days" class="block text-[10px] sm:text-sm font-black text-gray-800 truncate">0</span>
+                    </div>
+                    <div class="bg-emerald-50/80 px-1 py-0.5 sm:px-2.5 sm:py-1 rounded-md border border-emerald-200/80 shadow-2xs text-center min-w-0 overflow-hidden">
+                        <span class="block text-[7px] sm:text-[10px] font-bold text-emerald-700 uppercase tracking-tight truncate">Duties</span>
+                        <span id="kpi-principal-duties" class="block text-[10px] sm:text-sm font-black text-emerald-800 truncate">0</span>
+                    </div>
+                    <div class="bg-amber-50/80 px-1 py-0.5 sm:px-2.5 sm:py-1 rounded-md border border-amber-200/80 shadow-2xs text-center min-w-0 overflow-hidden">
+                        <span class="block text-[7px] sm:text-[10px] font-bold text-amber-700 uppercase tracking-tight truncate">Relief</span>
+                        <span id="kpi-principal-relief" class="block text-[10px] sm:text-sm font-black text-amber-800 truncate">0</span>
+                    </div>
+                    <div class="bg-rose-50/80 px-1 py-0.5 sm:px-2.5 sm:py-1 rounded-md border border-rose-200/80 shadow-2xs text-center min-w-0 overflow-hidden">
+                        <span class="block text-[7px] sm:text-[10px] font-bold text-rose-700 uppercase tracking-tight truncate">Leaves</span>
+                        <span id="kpi-principal-leaves" class="block text-[10px] sm:text-sm font-black text-rose-800 truncate">0</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Compartment 3: Modal Body (ONLY this scrolls vertically, zero horizontal overflow) -->
+            <div id="principal-monitor-body" class="p-2 sm:p-4 overflow-y-auto min-h-0 flex-1 bg-gray-50/60 space-y-2 custom-scroll"
+                style="-webkit-overflow-scrolling: touch; overscroll-behavior: contain; overflow-x: hidden; width: 100%; box-sizing: border-box;">
+                <!-- Tab 1: Schedule View -->
+                <div id="principal-monitor-schedule-view" class="space-y-2 w-full overflow-hidden">
+                    <div class="text-center py-10">
+                        <span class="animate-spin text-2xl inline-block">⏳</span>
+                        <span class="block mt-2 text-xs text-gray-500">Loading institutional schedule...</span>
+                    </div>
+                </div>
+
+                <!-- Tab 2: Department Breakdown View -->
+                <div id="principal-monitor-dept-view" class="hidden w-full overflow-hidden">
+                    <div id="principal-monitor-dept-table-container" class="w-full overflow-hidden"></div>
+                </div>
+            </div>
+
+            <!-- Compartment 4: Modal Footer (Fixed, shrink-0) -->
+            <div class="px-3 sm:px-5 py-2 border-t border-gray-100 bg-white shrink-0 flex items-center justify-between gap-2 overflow-hidden">
+                <span id="principal-monitor-footer-summary" class="text-[10px] text-gray-500 font-medium truncate flex-1 min-w-0">Ready</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button onclick="printPrincipalMonitorReport()"
+                        class="bg-gray-100 hover:bg-gray-200 text-gray-700 px-2 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold transition flex items-center gap-1">
+                        <span>🖨️</span> <span class="hidden sm:inline">Print</span>
+                    </button>
+                    <button onclick="closeModal('principal-monitor-modal')"
+                        class="bg-gray-800 hover:bg-gray-900 text-white px-3 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold shadow-2xs transition">
+                        Close
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+
+    <div id="dashboard-invig-modal"
+        class="hidden fixed inset-0 bg-gray-900 bg-opacity-60 z-[80] flex justify-center items-center p-4 backdrop-blur-sm transition-opacity">
+        <div
+            class="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[85vh] animate-slide-up">
+
+            <div class="bg-gradient-to-r from-indigo-600 to-blue-600 p-4 flex justify-between items-center shrink-0">
+                <div>
+                    <h3 class="text-lg font-bold text-white flex items-center gap-2">
+                        <span class="bg-white/20 p-1.5 rounded-lg">📋</span>
+                        <span id="dash-modal-title">Session Details</span>
+                    </h3>
+                    <p class="text-indigo-100 text-xs mt-0.5" id="dash-modal-subtitle">Invigilators on Duty</p>
+                </div>
+                <button onclick="document.getElementById('dashboard-invig-modal').classList.add('hidden')"
+                    class="text-white/80 hover:text-white hover:bg-white/20 p-2 rounded-full transition">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24"
+                        stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div id="dash-invig-list" class="p-4 overflow-y-auto custom-scroll space-y-3 bg-gray-50/50 flex-1">
+            </div>
+
+            <div class="p-3 border-t border-gray-100 bg-white text-center shrink-0">
+                <p class="text-[10px] text-gray-400">Tap WhatsApp icon to contact invigilator</p>
+            </div>
+        </div>
+    </div>
+
+
+<div id="merge-slots-modal" class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-4">
+    <div class="glass-panel w-full max-w-md bg-white/95 p-6 rounded-xl shadow-2xl animate-slide-up relative">
+        <h3 class="text-xl font-bold text-gray-800 mb-2 flex items-center gap-2">🔗 Merge Invigilation Slots</h3>
+        <p class="text-xs text-gray-500 mb-5">Move volunteers from an old/orphaned slot into a valid slot.</p>
+        
+        <div class="space-y-4">
+            <!-- Source Slot -->
+            <div class="bg-red-50 p-3 rounded-lg border border-red-100">
+                <label class="block text-xs font-bold text-red-600 uppercase mb-1 flex items-center gap-1">
+                    <span>📤</span> Source Slot (To be Deleted)
+                </label>
+                <select id="merge-source-slot" class="w-full p-2 border border-red-200 rounded text-sm bg-white font-medium text-gray-700 focus:ring-red-500 focus:border-red-500">
+                </select>
+                <p class="text-[10px] text-red-500 font-medium mt-1">Volunteers here will be moved out.</p>
+            </div>
+
+            <!-- Arrow Icon -->
+            <div class="flex justify-center -my-2 relative z-10">
+                <div class="bg-white border-2 border-gray-100 rounded-full p-1.5 shadow-sm text-gray-400">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-5 h-5">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M19.5 13.5 12 21m0 0-7.5-7.5M12 21V3" />
+                    </svg>
+                </div>
+            </div>
+
+            <!-- Target Slot -->
+            <div class="bg-green-50 p-3 rounded-lg border border-green-100">
+                <label class="block text-xs font-bold text-green-700 uppercase mb-1 flex items-center gap-1">
+                    <span>📥</span> Target Slot (To Keep)
+                </label>
+                <select id="merge-target-slot" class="w-full p-2 border border-green-300 rounded text-sm bg-white font-bold text-gray-800 focus:ring-green-500 focus:border-green-500">
+                </select>
+                <p class="text-[10px] text-green-600 font-medium mt-1">Volunteers will arrive here.</p>
+            </div>
+        </div>
+
+        <div class="mt-6 pt-4 border-t border-gray-100 flex justify-end gap-3">
+            <button onclick="closeModal('merge-slots-modal')" class="px-5 py-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg text-sm font-bold transition">Cancel</button>
+            <button id="btn-execute-merge" onclick="executeMergeSlots()" class="px-5 py-2 bg-indigo-600 text-white rounded-lg text-sm font-bold shadow-md hover:bg-indigo-700 flex items-center gap-2 transition">
+                Merge Slots Now
+            </button>
+        </div>
+    </div>
+</div>
+    
+
+
+<div id="vacation-report-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+    <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg m-4">
+        <h3 class="text-lg font-bold text-gray-800 mb-2">Generate Vacation Duty Report</h3>
+        <p class="text-xs text-gray-500 mb-4">Calculate Special Earned Leaves (Surrender) with Intervening Holidays.</p>
+
+        <div class="space-y-4">
+            <div class="grid grid-cols-2 gap-4">
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Vacation Start</label>
+                    <input type="date" id="vac-start" class="w-full p-2 border border-gray-300 rounded text-sm">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Vacation End</label>
+                    <input type="date" id="vac-end" class="w-full p-2 border border-gray-300 rounded text-sm">
+                </div>
+            </div>
+
+            <div class="border-t pt-3 border-gray-100">
+                <label class="block text-xs font-bold text-gray-500 uppercase mb-2">Additional Holidays</label>
+                <p class="text-[10px] text-gray-400 mb-2">Saturday & Sunday are detected automatically. Add other specific holidays (e.g., Vishu, May 1st) below.</p>
+                
+                <div class="flex gap-2 mb-3">
+                    <input type="date" id="vac-holiday-input" class="flex-1 p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-indigo-500 outline-none">
+                    <button onclick="addVacationHoliday()" class="bg-indigo-600 text-white px-4 py-2 rounded text-xs font-bold hover:bg-indigo-700 shadow-sm transition">
+                        + Add Date
+                    </button>
+                </div>
+
+                <div id="vac-holiday-list" class="flex flex-wrap gap-2 min-h-[50px] max-h-[100px] overflow-y-auto p-2 border border-gray-200 rounded bg-gray-50">
+                    <span class="text-xs text-gray-400 italic self-center pl-1">No additional holidays added.</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="mt-6 flex justify-end gap-2 border-t pt-4">
+            <button onclick="closeModal('vacation-report-modal')" class="px-4 py-2 text-gray-600 bg-gray-100 rounded text-sm font-bold hover:bg-gray-200">Cancel</button>
+    
+            <button onclick="downloadVacationPDF()" class="px-5 py-2 bg-red-600 text-white rounded text-sm font-bold hover:bg-red-700 shadow flex items-center gap-2">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
+                PDF
+            </button>
+
+            <button onclick="downloadVacationCertificates()" class="px-5 py-2 bg-blue-600 text-white rounded text-sm font-bold hover:bg-blue-700 shadow flex items-center gap-2">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                Certificates
+            </button>
+
+            <button onclick="generateVacationReport()" class="px-5 py-2 bg-orange-600 text-white rounded text-sm font-bold hover:bg-orange-700 shadow flex items-center gap-2">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"></path></svg>
+                Print A4
+            </button>
+        </div>
+        
+    </div>
+</div>
+
+<!-- DIRECT ADD ADMIN MODAL (SEARCHABLE) -->
+<div id="direct-add-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50">
+    <div class="bg-white rounded-xl shadow-2xl p-6 w-full max-w-sm m-4">
+        <h3 class="text-lg font-bold text-gray-800 mb-1">Direct Add Staff</h3>
+        <p class="text-xs text-gray-500 mb-4">Slot: <span id="direct-add-slot-key" class="font-bold text-indigo-600"></span></p>
+        
+        <div class="space-y-4">
+            
+            <div class="relative">
+                <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Search Available Faculty</label>
+                <!-- Search Input Field -->
+                <input type="text" id="direct-add-search-input" placeholder="Type name or department..." class="w-full p-2.5 border border-gray-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-indigo-500 outline-none transition shadow-inner" autocomplete="off" oninput="filterDirectAddStaff()">
+                <!-- Hidden Storage for exact Email -->
+                <input type="hidden" id="direct-add-hidden-email">
+                
+                <!-- Floating Results Container -->
+                <div id="direct-add-dropdown" class="hidden absolute top-full left-0 right-0 mt-1 bg-white border border-gray-200 rounded-lg shadow-2xl max-h-48 overflow-y-auto custom-scroll z-50">
+                    <!-- Results populated by Javascript -->
+                </div>
+            </div>
+
+            <div class="bg-blue-50 p-3 rounded-lg border border-blue-200 text-[10px] text-blue-800 leading-relaxed shadow-sm">
+                <strong>ℹ️ Note:</strong> This dynamically excludes staff currently assigned, on leave, or holding active Admin Roles (EXCL, CS, SAS, Principal).
+            </div>
+        </div>
+
+        <div class="mt-6 flex justify-end gap-2">
+            <button onclick="closeModal('direct-add-modal')" class="px-4 py-2 text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg text-sm font-bold transition">Cancel</button>
+            <button id="direct-add-confirm-btn" onclick="confirmDirectAdd()" class="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-bold hover:bg-indigo-700 shadow transition disabled:opacity-50 disabled:cursor-not-allowed">Add Faculty</button>
+        </div>
+    </div>
+</div>
+
+<!-- ADMIN: Direct Unavailable Search Modal -->
+<div id="direct-unavail-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-50 flex justify-center items-center z-50 p-4">
+    <div class="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-sm m-4 border border-red-50">
+        <h3 class="text-xl font-black text-gray-800 mb-1 flex items-center gap-2">
+            <span class="text-red-600 bg-red-50 p-1.5 rounded-lg shadow-sm">⛔</span> Mark Unavailable
+        </h3>
+        <p class="text-[10px] text-gray-500 mb-6 uppercase tracking-wider font-bold">Slot: <span id="direct-unavail-slot-key" class="text-red-700 bg-red-50 px-2 py-0.5 rounded border border-red-100"></span></p>
+        
+        <div class="space-y-4">
+            <div class="relative">
+                <label class="block text-[10px] font-black text-red-800 uppercase mb-1.5 tracking-tighter">Search Faculty to Excuse</label>
+                <input type="text" id="direct-unavail-search-input" 
+                    placeholder="Search by name or department..." 
+                    class="w-full p-3 border-2 border-red-100 rounded-xl text-sm bg-white focus:ring-4 focus:ring-red-500/10 focus:border-red-500 outline-none transition shadow-sm font-medium" 
+                    autocomplete="off" 
+                    oninput="filterDirectUnavailStaff()">
+                
+                <input type="hidden" id="direct-unavail-hidden-email">
+                
+                <div id="direct-unavail-dropdown" class="hidden absolute top-full left-0 right-0 mt-2 bg-white border-2 border-red-50 rounded-xl shadow-2xl max-h-48 overflow-y-auto custom-scroll z-50">
+                    <!-- Results populated by Javascript -->
+                </div>
+            </div>
+
+            <div class="bg-red-50 p-3 rounded-xl border border-red-100 text-[10px] text-red-800 leading-relaxed shadow-sm font-medium italic">
+                <strong>ℹ️ God Access:</strong> This search allows you to excuse ANY staff from this session (including CS, SAS, and Principal).
+            </div>
+        </div>
+
+        <div class="mt-8 flex justify-end gap-3">
+            <button onclick="closeModal('direct-unavail-modal')" class="px-5 py-2.5 text-gray-400 bg-gray-50 hover:bg-gray-100 rounded-xl text-xs font-black transition uppercase tracking-widest">Cancel</button>
+            <button id="direct-unavail-confirm-btn" onclick="confirmDirectUnavail()" 
+                class="px-6 py-2.5 bg-red-600 text-white rounded-xl text-xs font-black hover:bg-red-700 shadow-lg shadow-red-200 transition-all uppercase tracking-widest disabled:opacity-50">Next ➡️</button>
+        </div>
+    </div>
+</div>
+
+
+    
+
+    <!-- Super Admin College Switcher Modal -->
+    <div id="super-admin-college-modal" class="hidden fixed inset-0 bg-gray-900/60 backdrop-blur-sm z-[100] flex items-center justify-center p-4 animate-fadeIn">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full border border-gray-100 overflow-hidden transform transition-all">
+            <div class="bg-gradient-to-r from-amber-500 to-amber-600 px-6 py-4 text-white flex justify-between items-center">
+                <div class="flex items-center gap-2">
+                    <span class="text-xl">👑</span>
+                    <h3 class="font-bold text-base md:text-lg">Super Admin College Portal</h3>
+                </div>
+                <button id="close-super-college-modal" class="text-white hover:text-amber-100 text-2xl font-bold leading-none">&times;</button>
+            </div>
+            <div class="p-6 space-y-4">
+                <p class="text-sm text-gray-600">Select any college to access its Invigilation Portal with full Administrative rights:</p>
+                <div>
+                    <label class="block text-xs font-bold text-gray-700 uppercase mb-1">Target College</label>
+                    <select id="super-admin-college-select" class="w-full border border-gray-300 rounded-lg p-2.5 text-sm font-medium focus:ring-2 focus:ring-amber-500 focus:border-amber-500 bg-white">
+                        <option value="">Loading colleges...</option>
+                    </select>
+                </div>
+                <div class="flex gap-3 pt-2">
+                    <button id="btn-confirm-super-college" class="flex-1 bg-amber-600 hover:bg-amber-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm shadow transition">
+                        Open Invigilation Portal
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="invigilation.js?v=12.8.83">
+    </script>
+
+
+</body>
+
+</html>

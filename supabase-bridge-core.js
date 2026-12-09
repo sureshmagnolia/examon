@@ -1,0 +1,429 @@
+/**
+ * Pure Firestore-semantics compatibility helpers for Examon (Supabase backend).
+ * No browser DOM or network dependencies so all logic can be unit-tested in Node.
+ */
+
+export const SENTINEL_KEY = '__examonSentinel';
+
+export function arrayUnion(...values) {
+    return { [SENTINEL_KEY]: 'arrayUnion', values };
+}
+
+export function arrayRemove(...values) {
+    return { [SENTINEL_KEY]: 'arrayRemove', values };
+}
+
+export function deleteField() {
+    return { [SENTINEL_KEY]: 'deleteField' };
+}
+
+export function serverTimestamp() {
+    return { [SENTINEL_KEY]: 'serverTimestamp' };
+}
+
+export function isSentinel(val, kind = null) {
+    if (!val || typeof val !== 'object') return false;
+    if (!(SENTINEL_KEY in val)) return false;
+    return kind ? val[SENTINEL_KEY] === kind : true;
+}
+
+export function isPlainObject(val) {
+    return Boolean(
+        val &&
+        typeof val === 'object' &&
+        !Array.isArray(val) &&
+        !(val instanceof Date) &&
+        !isSentinel(val)
+    );
+}
+
+export function generateFirestoreId(length = 20) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let out = '';
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(length);
+        crypto.getRandomValues(bytes);
+        for (let i = 0; i < length; i++) {
+            out += chars[bytes[i] % chars.length];
+        }
+        return out;
+    }
+    for (let i = 0; i < length; i++) {
+        out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+}
+
+export function splitPathSegments(segments) {
+    const parts = [];
+    for (const seg of segments) {
+        if (seg === undefined || seg === null) continue;
+        String(seg)
+            .split('/')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .forEach((s) => parts.push(s));
+    }
+    return parts;
+}
+
+/**
+ * Maps Firestore collection/document paths to Supabase PostgreSQL tables and keys.
+ */
+export function resolveCollectionPath(rawSegments) {
+    const segments = splitPathSegments(rawSegments);
+    if (segments.length === 1 && segments[0] === 'colleges') {
+        return { kind: 'collection', table: 'colleges', pkCol: 'id', collegeId: null, segments };
+    }
+    if (segments.length === 1 && segments[0] === 'global') {
+        return { kind: 'collection', table: 'global_settings', pkCol: 'doc_id', collegeId: null, segments };
+    }
+    if (segments.length === 1 && segments[0] === 'public_seating') {
+        return { kind: 'collection', table: 'public_seating', pkCol: 'doc_id', collegeId: null, segments };
+    }
+    if (segments.length === 1 && segments[0] === 'public_print_queue') {
+        return { kind: 'collection', table: 'public_print_queue', pkCol: 'doc_id', collegeId: null, segments };
+    }
+    if (segments.length === 3 && segments[0] === 'colleges') {
+        const collegeId = segments[1];
+        const sub = segments[2];
+        const map = {
+            system_data: { table: 'college_system_data', pkCol: 'doc_id' },
+            sessions: { table: 'exam_sessions', pkCol: 'session_id' },
+            session_students: { table: 'session_students', pkCol: 'doc_id' },
+            slots_daily: { table: 'slots_daily', pkCol: 'shard_id' },
+            slots_data: { table: 'legacy_slots_data', pkCol: 'shard_id' },
+            data: { table: 'legacy_data_chunks', pkCol: 'doc_id' },
+            logs: { table: 'activity_logs', pkCol: 'id' },
+            live_presence: { table: 'live_presence', pkCol: 'doc_id' }
+        };
+        const target = map[sub];
+        if (!target) {
+            throw new Error(`Unsupported Firestore subcollection path: ${segments.join('/')}`);
+        }
+        return {
+            kind: 'collection',
+            table: target.table,
+            pkCol: target.pkCol,
+            collegeId,
+            subcollection: sub,
+            segments
+        };
+    }
+    throw new Error(`Unsupported Firestore collection path: ${segments.join('/')}`);
+}
+
+export function resolveDocumentPath(rawSegments) {
+    const segments = splitPathSegments(rawSegments);
+    if (segments.length === 2 && segments[0] === 'colleges') {
+        return {
+            kind: 'doc',
+            table: 'colleges',
+            pkCol: 'id',
+            docId: segments[1],
+            collegeId: segments[1],
+            segments
+        };
+    }
+    if (segments.length === 2 && segments[0] === 'global') {
+        return {
+            kind: 'doc',
+            table: 'global_settings',
+            pkCol: 'doc_id',
+            docId: segments[1],
+            collegeId: null,
+            segments
+        };
+    }
+    if (segments.length === 2 && segments[0] === 'public_seating') {
+        return {
+            kind: 'doc',
+            table: 'public_seating',
+            pkCol: 'doc_id',
+            docId: segments[1],
+            collegeId: null,
+            segments
+        };
+    }
+    if (segments.length === 2 && segments[0] === 'public_print_queue') {
+        return {
+            kind: 'doc',
+            table: 'public_print_queue',
+            pkCol: 'doc_id',
+            docId: segments[1],
+            collegeId: null,
+            segments
+        };
+    }
+    if (segments.length === 4 && segments[0] === 'colleges') {
+        const colInfo = resolveCollectionPath(segments.slice(0, 3));
+        return {
+            kind: 'doc',
+            table: colInfo.table,
+            pkCol: colInfo.pkCol,
+            docId: segments[3],
+            collegeId: colInfo.collegeId,
+            subcollection: colInfo.subcollection,
+            segments
+        };
+    }
+    throw new Error(`Unsupported Firestore document path: ${segments.join('/')}`);
+}
+
+function deepResolveValue(val, nowIso) {
+    if (isSentinel(val, 'serverTimestamp')) return nowIso;
+    if (isSentinel(val, 'deleteField')) return undefined;
+    if (isSentinel(val, 'arrayUnion')) return [...val.values];
+    if (isSentinel(val, 'arrayRemove')) return [];
+    if (val instanceof Date) return val.toISOString();
+    if (Array.isArray(val)) return val.map((item) => deepResolveValue(item, nowIso));
+    if (isPlainObject(val)) {
+        const out = {};
+        for (const [k, v] of Object.entries(val)) {
+            const resolved = deepResolveValue(v, nowIso);
+            if (resolved !== undefined) out[k] = resolved;
+        }
+        return out;
+    }
+    return val;
+}
+
+const CASE_INSENSITIVE_ARRAY_KEYS = new Set([
+    'allowedUsers',
+    'staffAccessList',
+    'admins',
+    'emails'
+]);
+
+function sameArrayValue(a, b, caseInsensitive = false) {
+    if (caseInsensitive && typeof a === 'string' && typeof b === 'string') {
+        return a.trim().toLowerCase() === b.trim().toLowerCase();
+    }
+    if (a === b) return true;
+    if (typeof a === 'object' && typeof b === 'object' && a !== null && b !== null) {
+        return JSON.stringify(a) === JSON.stringify(b);
+    }
+    return false;
+}
+
+function mergeRecursive(target, patch, { caseInsensitiveKey = false, nowIso }) {
+    const out = isPlainObject(target) ? { ...target } : {};
+    for (const [k, v] of Object.entries(patch || {})) {
+        const isEmailArr = caseInsensitiveKey || CASE_INSENSITIVE_ARRAY_KEYS.has(k);
+        if (isSentinel(v, 'deleteField')) {
+            delete out[k];
+        } else if (isSentinel(v, 'serverTimestamp')) {
+            out[k] = nowIso;
+        } else if (isSentinel(v, 'arrayUnion')) {
+            const baseArr = Array.isArray(out[k]) ? [...out[k]] : [];
+            for (const item of v.values) {
+                const resolvedItem = deepResolveValue(item, nowIso);
+                if (!baseArr.some((existing) => sameArrayValue(existing, resolvedItem, isEmailArr))) {
+                    baseArr.push(resolvedItem);
+                }
+            }
+            out[k] = baseArr;
+        } else if (isSentinel(v, 'arrayRemove')) {
+            const baseArr = Array.isArray(out[k]) ? out[k] : [];
+            const removeVals = v.values.map((item) => deepResolveValue(item, nowIso));
+            out[k] = baseArr.filter(
+                (existing) => !removeVals.some((rem) => sameArrayValue(existing, rem, isEmailArr))
+            );
+        } else if (isPlainObject(v) && isPlainObject(out[k])) {
+            out[k] = mergeRecursive(out[k], v, { caseInsensitiveKey: isEmailArr, nowIso });
+        } else {
+            const resolved = deepResolveValue(v, nowIso);
+            if (resolved !== undefined) {
+                out[k] = resolved;
+            }
+        }
+    }
+    return out;
+}
+
+function applyDotPath(target, dotPath, value, nowIso) {
+    const parts = dotPath.split('.').filter(Boolean);
+    if (parts.length <= 1) {
+        return mergeRecursive(target, { [dotPath]: value }, { nowIso });
+    }
+    const root = { ...target };
+    let cursor = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+        const p = parts[i];
+        cursor[p] = isPlainObject(cursor[p]) ? { ...cursor[p] } : {};
+        cursor = cursor[p];
+    }
+    const leafKey = parts[parts.length - 1];
+    const updatedLeaf = mergeRecursive(cursor, { [leafKey]: value }, { nowIso });
+    cursor[leafKey] = updatedLeaf[leafKey];
+    if (!(leafKey in updatedLeaf)) {
+        delete cursor[leafKey];
+    }
+    return root;
+}
+
+/**
+ * Resolves setDoc / setDoc({ merge: true }) / updateDoc against existing JSON data.
+ */
+export function applySentinelsAndMerge(existingData, patchData, { merge = false, isUpdate = false, nowIso = new Date().toISOString() } = {}) {
+    if (!merge && !isUpdate) {
+        return deepResolveValue(patchData || {}, nowIso);
+    }
+
+    let result = isPlainObject(existingData) ? { ...existingData } : {};
+    if (isUpdate) {
+        for (const [k, v] of Object.entries(patchData || {})) {
+            if (k.includes('.')) {
+                result = applyDotPath(result, k, v, nowIso);
+            } else {
+                result = mergeRecursive(result, { [k]: v }, { nowIso });
+            }
+        }
+        return result;
+    }
+
+    return mergeRecursive(result, patchData || {}, { nowIso });
+}
+
+export function getNestedValue(obj, fieldPath) {
+    if (!obj || typeof obj !== 'object') return undefined;
+    if (fieldPath in obj) return obj[fieldPath];
+    const parts = String(fieldPath).split('.');
+    let curr = obj;
+    for (const p of parts) {
+        if (curr === null || curr === undefined || typeof curr !== 'object') return undefined;
+        curr = curr[p];
+    }
+    return curr;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+
+export function toComparable(val) {
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'string' && ISO_DATE_RE.test(val)) {
+        const ms = Date.parse(val);
+        if (!Number.isNaN(ms)) return ms;
+    }
+    if (val && typeof val === 'object' && typeof val.toMillis === 'function') {
+        return val.toMillis();
+    }
+    return val;
+}
+
+export function evaluateWhere(docData, field, op, targetValue) {
+    const raw = getNestedValue(docData, field);
+    const isCaseInsensitiveField = CASE_INSENSITIVE_ARRAY_KEYS.has(field);
+
+    if (op === 'array-contains') {
+        if (!Array.isArray(raw)) return false;
+        return raw.some((item) => sameArrayValue(item, targetValue, isCaseInsensitiveField));
+    }
+    if (op === 'in') {
+        return Array.isArray(targetValue) && targetValue.some((t) => sameArrayValue(raw, t, isCaseInsensitiveField));
+    }
+    if (op === 'not-in') {
+        return Array.isArray(targetValue) && !targetValue.some((t) => sameArrayValue(raw, t, isCaseInsensitiveField));
+    }
+
+    const left = toComparable(raw);
+    const right = toComparable(targetValue);
+
+    if (op === '==') return sameArrayValue(left, right, isCaseInsensitiveField);
+    if (op === '!=') return !sameArrayValue(left, right, isCaseInsensitiveField);
+    if (left === undefined || left === null || right === undefined || right === null) return false;
+    if (op === '<') return left < right;
+    if (op === '<=') return left <= right;
+    if (op === '>') return left > right;
+    if (op === '>=') return left >= right;
+    return false;
+}
+
+function compareValues(a, b, direction = 'asc') {
+    const av = toComparable(a);
+    const bv = toComparable(b);
+    let cmp = 0;
+    if (av === bv) cmp = 0;
+    else if (av === undefined || av === null) cmp = -1;
+    else if (bv === undefined || bv === null) cmp = 1;
+    else if (av < bv) cmp = -1;
+    else if (av > bv) cmp = 1;
+    return direction === 'desc' ? -cmp : cmp;
+}
+
+/**
+ * Evaluates Firestore query constraints (where, orderBy, startAfter, endBefore, limit, limitToLast)
+ * on an array of { id, data } records.
+ */
+export function applyQueryConstraints(records, constraints = []) {
+    let list = [...(records || [])];
+
+    const wheres = constraints.filter((c) => c && c.type === 'where');
+    const orders = constraints.filter((c) => c && c.type === 'orderBy');
+    const startAfterC = constraints.find((c) => c && c.type === 'startAfter');
+    const endBeforeC = constraints.find((c) => c && c.type === 'endBefore');
+    const limitC = constraints.find((c) => c && c.type === 'limit');
+    const limitLastC = constraints.find((c) => c && c.type === 'limitToLast');
+
+    if (wheres.length > 0) {
+        list = list.filter((rec) =>
+            wheres.every((w) => evaluateWhere(rec.data, w.field, w.op, w.value))
+        );
+    }
+
+    if (orders.length > 0) {
+        list.sort((ra, rb) => {
+            for (const o of orders) {
+                const cmp = compareValues(
+                    getNestedValue(ra.data, o.field),
+                    getNestedValue(rb.data, o.field),
+                    o.direction
+                );
+                if (cmp !== 0) return cmp;
+            }
+            return String(ra.id).localeCompare(String(rb.id));
+        });
+    }
+
+    if (startAfterC) {
+        const cursor = startAfterC.cursor;
+        if (cursor && cursor.id !== undefined) {
+            const idx = list.findIndex((r) => r.id === cursor.id);
+            if (idx !== -1) {
+                list = list.slice(idx + 1);
+            } else if (orders.length > 0) {
+                const cData = typeof cursor.data === 'function' ? cursor.data() : cursor.data;
+                const primary = orders[0];
+                const cursorVal = getNestedValue(cData, primary.field);
+                list = list.filter((r) => compareValues(getNestedValue(r.data, primary.field), cursorVal, primary.direction) > 0);
+            }
+        }
+    }
+
+    if (endBeforeC) {
+        const cursor = endBeforeC.cursor;
+        if (cursor && cursor.id !== undefined) {
+            const idx = list.findIndex((r) => r.id === cursor.id);
+            if (idx !== -1) {
+                list = list.slice(0, idx);
+            } else if (orders.length > 0) {
+                const cData = typeof cursor.data === 'function' ? cursor.data() : cursor.data;
+                const primary = orders[0];
+                const cursorVal = getNestedValue(cData, primary.field);
+                list = list.filter((r) => compareValues(getNestedValue(r.data, primary.field), cursorVal, primary.direction) < 0);
+            }
+        }
+    }
+
+    if (limitC && typeof limitC.count === 'number') {
+        list = list.slice(0, limitC.count);
+    } else if (limitLastC && typeof limitLastC.count === 'number') {
+        list = list.slice(Math.max(0, list.length - limitLastC.count));
+    }
+
+    return list;
+}
+
+export function normalizeStoragePath(rawPath) {
+    return String(rawPath || '').replace(/^\/+/, '').replace(/\/+$/, '');
+}
