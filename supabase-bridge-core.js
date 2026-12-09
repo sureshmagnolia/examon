@@ -427,3 +427,37 @@ export function applyQueryConstraints(records, constraints = []) {
 export function normalizeStoragePath(rawPath) {
     return String(rawPath || '').replace(/^\/+/, '').replace(/\/+$/, '');
 }
+
+/**
+ * Builds a Supabase row payload matching `supabase/schema.sql` columns
+ * for a resolved Firestore document target.
+ */
+export function buildRowPayload(info, dataObj, nowIso = new Date().toISOString()) {
+    const row = { data: dataObj };
+    row[info.pkCol] = info.docId;
+
+    if (info.collegeId && info.table !== 'colleges') {
+        row.college_id = info.collegeId;
+    }
+    if (info.table === 'exam_sessions') {
+        const ts = Number(dataObj?.meta?.examTimestamp);
+        row.exam_timestamp = Number.isFinite(ts) ? ts : null;
+    }
+    if (info.table === 'legacy_data_chunks') {
+        const idx = Number(dataObj?.index);
+        row.chunk_index = Number.isFinite(idx) ? idx : null;
+    }
+    if (info.table === 'activity_logs') {
+        row.t = dataObj?.t || nowIso;
+    }
+    if (info.table === 'live_presence') {
+        row.last_seen = dataObj?.lastSeen || nowIso;
+    }
+    if (info.table === 'public_seating' || info.table === 'public_print_queue') {
+        row.college_id = dataObj?.collegeId || info.docId;
+    }
+    if (info.table !== 'activity_logs' && info.table !== 'live_presence') {
+        row.updated_at = nowIso;
+    }
+    return row;
+}

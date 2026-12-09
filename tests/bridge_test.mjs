@@ -12,7 +12,8 @@ import {
     resolveDocumentPath,
     applySentinelsAndMerge,
     applyQueryConstraints,
-    normalizeStoragePath
+    normalizeStoragePath,
+    buildRowPayload
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -62,6 +63,104 @@ test('resolveCollectionPath and resolveDocumentPath map all Firestore paths', ()
     assert.equal(resolveCollectionPath(['colleges', 'c1', 'logs']).table, 'activity_logs');
     assert.equal(resolveDocumentPath(['colleges/c1/live_presence/user@x.com']).table, 'live_presence');
     assert.throws(() => resolveCollectionPath(['unknown_root']));
+});
+
+test('buildRowPayload produces exact schema columns for colleges and all subcollections', () => {
+    const nowIso = '2026-12-09T03:30:00.000Z';
+
+    const collegeRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123']),
+        { examCollegeName: 'Demo College', allowedUsers: ['admin@college.edu'] },
+        nowIso
+    );
+    assert.equal('college_id' in collegeRow, false);
+    assert.deepEqual(Object.keys(collegeRow).sort(), ['data', 'id', 'updated_at']);
+    assert.equal(collegeRow.id, 'col_123');
+    assert.equal(collegeRow.updated_at, nowIso);
+
+    const globalRow = buildRowPayload(
+        resolveDocumentPath(['global', 'whitelist']),
+        { emails: ['admin@college.edu'] },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(globalRow).sort(), ['data', 'doc_id', 'updated_at']);
+
+    const sysRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'system_data', 'settings']),
+        { googleScriptUrl: 'https://script.google.com/...' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(sysRow).sort(), ['college_id', 'data', 'doc_id', 'updated_at']);
+    assert.equal(sysRow.college_id, 'col_123');
+
+    const sessionRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'sessions', 's1']),
+        { meta: { examTimestamp: 1796786909795 } },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(sessionRow).sort(), ['college_id', 'data', 'exam_timestamp', 'session_id', 'updated_at']);
+    assert.equal(sessionRow.exam_timestamp, 1796786909795);
+
+    const studentsRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'session_students', 's1_chunk_0']),
+        { students: [] },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(studentsRow).sort(), ['college_id', 'data', 'doc_id', 'updated_at']);
+
+    const slotsDailyRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'slots_daily', '2026-12-09']),
+        { slots: [] },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(slotsDailyRow).sort(), ['college_id', 'data', 'shard_id', 'updated_at']);
+
+    const legacySlotsRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'slots_data', 'shard_0']),
+        { slots: [] },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(legacySlotsRow).sort(), ['college_id', 'data', 'shard_id', 'updated_at']);
+
+    const chunkRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'data', 'chunk_0']),
+        { index: 0, payload: '{}' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(chunkRow).sort(), ['chunk_index', 'college_id', 'data', 'doc_id', 'updated_at']);
+    assert.equal(chunkRow.chunk_index, 0);
+
+    const logRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'logs', 'log_1']),
+        { action: 'LOGIN' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(logRow).sort(), ['college_id', 'data', 'id', 't']);
+    assert.equal(logRow.t, nowIso);
+
+    const presenceRow = buildRowPayload(
+        resolveDocumentPath(['colleges', 'col_123', 'live_presence', 'user@x.com']),
+        { email: 'user@x.com' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(presenceRow).sort(), ['college_id', 'data', 'doc_id', 'last_seen']);
+    assert.equal(presenceRow.last_seen, nowIso);
+
+    const publicSeatingRow = buildRowPayload(
+        resolveDocumentPath(['public_seating', 'col_123_09.12.2026 | 10:00 AM']),
+        { collegeId: 'col_123' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(publicSeatingRow).sort(), ['college_id', 'data', 'doc_id', 'updated_at']);
+    assert.equal(publicSeatingRow.college_id, 'col_123');
+
+    const printRow = buildRowPayload(
+        resolveDocumentPath(['public_print_queue', 'job_1']),
+        { collegeId: 'col_123' },
+        nowIso
+    );
+    assert.deepEqual(Object.keys(printRow).sort(), ['college_id', 'data', 'doc_id', 'updated_at']);
+    assert.equal(printRow.college_id, 'col_123');
 });
 
 test('applySentinelsAndMerge handles arrayUnion, arrayRemove, deleteField, serverTimestamp, and dot paths', () => {
