@@ -3,7 +3,7 @@ import {
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
     initializeAppCheck, ReCaptchaV3Provider, getApp
 } from "./supabase-bridge.js";
-import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch } from "./supabase-bridge-core.js";
+import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists } from "./supabase-bridge-core.js";
 
 // --- INITIALIZE APP CHECK ---
 const app = getApp(); 
@@ -2791,42 +2791,71 @@ async function migrateOldSlotsData(collegeId, oldData, fromMonthlyShards = false
     }
 }
 
-async function syncStaffToCloud(affectedEmail = null) { // FIX: Added parameter
+async function syncStaffToCloud(affectedEmail = null, options = {}) { // FIX: Added overwrite & case-insensitive deduplication
+    const overwrite = Boolean(options && options.overwrite);
     updateSyncStatus("Saving...", "neutral");
     try {
         const ref = doc(db, "colleges", currentCollegeId, "system_data", "staff");
-        const cloudSnap = await getDoc(ref);
-        const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
-        
-        // 🛡️ SMART MERGE: Preserve Cloud Additions while saving local count changes
-        const mergedStaff = [...staffData];
-        cloudStaff.forEach(cs => {
-            if (cs.email === affectedEmail) return; // AUTHORITATIVE FIX: Skip adding the email we intentionally deleted
+        const affectedNorm = typeof affectedEmail === 'string' ? affectedEmail.trim().toLowerCase() : '';
+        let finalStaff = deduplicateStaffByEmail(staffData);
 
-            if (!mergedStaff.find(ls => ls.email === cs.email)) {
-                mergedStaff.push(cs);
-            }
-        });
+        if (!overwrite) {
+            const cloudSnap = await getDoc(ref);
+            const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
+            // 🛡️ SMART MERGE: Preserve Cloud Additions while preventing duplicate emails
+            const filteredCloud = affectedNorm
+                ? cloudStaff.filter(cs => String(cs?.email || '').trim().toLowerCase() !== affectedNorm)
+                : cloudStaff;
+            finalStaff = mergeUniqueStaffLists(finalStaff, filteredCloud).merged;
+        }
+
+        staffData = finalStaff;
+        refreshStaffMap();
+        localStorage.setItem('examStaffData', JSON.stringify(finalStaff));
 
         await setDoc(ref, { 
-            examStaffData: JSON.stringify(mergedStaff) 
+            examStaffData: JSON.stringify(finalStaff) 
         }, { merge: true });
         
         updateSyncStatus("Synced", "success");
         if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
+        return true;
     } catch (e) {
         console.error(e);
         updateSyncStatus("Save Failed", "error");
+        return false;
     }
 }
 
-// --- NEW: ADD STAFF ACCESS (SEPARATE FIELD) ---
-async function addStaffAccess(email) {
+// --- NEW: ADD STAFF ACCESS (SEPARATE FIELD, BATCHED) ---
+async function addStaffAccessBulk(emails = []) {
+    const seen = new Set();
+    const validEmails = [];
+    for (const raw of (emails || [])) {
+        const em = typeof raw === 'string' ? raw.trim() : '';
+        const norm = em.toLowerCase();
+        if (!em || !em.includes('@') || seen.has(norm)) continue;
+        seen.add(norm);
+        validEmails.push(em);
+    }
+    if (validEmails.length === 0) return { ok: true, count: 0 };
+
     try {
         const ref = doc(db, "colleges", currentCollegeId);
-        // Add to 'staffAccessList' instead of 'allowedUsers'
-        await updateDoc(ref, { staffAccessList: arrayUnion(email) });
-    } catch (e) { console.error(e); }
+        const CHUNK_SIZE = 200;
+        for (let i = 0; i < validEmails.length; i += CHUNK_SIZE) {
+            const chunk = validEmails.slice(i, i + CHUNK_SIZE);
+            await updateDoc(ref, { staffAccessList: arrayUnion(...chunk) });
+        }
+        return { ok: true, count: validEmails.length };
+    } catch (e) {
+        console.error(e);
+        return { ok: false, count: 0, error: e };
+    }
+}
+
+async function addStaffAccess(email) {
+    return await addStaffAccessBulk([email]);
 }
 
 async function removeStaffAccess(email) {
@@ -7411,6 +7440,35 @@ window.downloadStaffTemplate = function () {
 // 2. Global Vars for Upload State
 let tempStaffData = [];
 let tempUniqueStaff = [];
+let isStaffImportInProgress = false;
+
+function setStaffImportBusy(busy, activeBtn = null, activeLabel = '') {
+    isStaffImportInProgress = Boolean(busy);
+    const mergeBtn = document.getElementById('btn-staff-merge');
+    const replaceBtn = document.getElementById('btn-staff-replace');
+    const cancelBtn = document.getElementById('btn-staff-cancel');
+    [mergeBtn, replaceBtn, cancelBtn].forEach(btn => {
+        if (!btn) return;
+        if (busy) {
+            if (!btn.dataset.defaultLabel) btn.dataset.defaultLabel = btn.innerHTML;
+            btn.disabled = true;
+            btn.classList.add('opacity-60', 'cursor-not-allowed');
+            if (btn === activeBtn && activeLabel) btn.textContent = activeLabel;
+        } else {
+            btn.disabled = false;
+            btn.classList.remove('opacity-60', 'cursor-not-allowed');
+            if (btn.dataset.defaultLabel) btn.innerHTML = btn.dataset.defaultLabel;
+        }
+    });
+}
+
+window.closeStaffConflictModal = function () {
+    if (isStaffImportInProgress) return;
+    tempStaffData = [];
+    tempUniqueStaff = [];
+    setStaffImportBusy(false);
+    window.closeModal('staff-conflict-modal');
+};
 
 // 3. Handle File Selection
 window.handleStaffCSVUpload = function (input) {
@@ -7423,12 +7481,16 @@ window.handleStaffCSVUpload = function (input) {
         processStaffCSV(text);
         input.value = ''; // Reset
     };
+    reader.onerror = function () {
+        input.value = '';
+        UiModal.alert("Failed to read CSV file.");
+    };
     reader.readAsText(file);
 }
 
 // 4. Parse & Analyze CSV (Robust Date Parsing)
 function processStaffCSV(csvText) {
-    const lines = csvText.split('\n');
+    const lines = csvText.split(/\r?\n/);
     if (lines.length < 2) return UiModal.alert("CSV is empty or invalid.");
 
     const headers = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/['"]+/g, ''));
@@ -7486,16 +7548,16 @@ function processStaffCSV(csvText) {
         const regex = /,(?=(?:(?:[^"]*"){2})*[^"]*$)/; // Handle commas in quotes
         const row = line.split(regex).map(val => val.trim().replace(/^"|"$/g, ''));
 
-        const name = row[nameIdx];
-        const email = row[emailIdx];
+        const name = (row[nameIdx] || '').trim();
+        const email = (row[emailIdx] || '').trim();
 
         if (name && email) {
             parsedData.push({
                 name: name,
                 email: email,
-                phone: phoneIdx !== -1 ? row[phoneIdx] : "",
-                dept: deptIdx !== -1 ? row[deptIdx] : "",
-                designation: desigIdx !== -1 ? row[desigIdx] : "Assistant Professor",
+                phone: phoneIdx !== -1 ? (row[phoneIdx] || '').trim() : "",
+                dept: deptIdx !== -1 ? (row[deptIdx] || '').trim() : "",
+                designation: desigIdx !== -1 ? ((row[desigIdx] || '').trim() || "Assistant Professor") : "Assistant Professor",
                 joiningDate: joinIdx !== -1 ? formatDate(row[joinIdx]) : getIsoDateLocal(),
                 // Defaults
                 dutiesDone: 0,
@@ -7505,69 +7567,129 @@ function processStaffCSV(csvText) {
         }
     }
 
-    if (parsedData.length === 0) {
+    const cleanParsed = deduplicateStaffByEmail(parsedData);
+    if (cleanParsed.length === 0) {
         UiModal.alert("No valid data found in CSV.");
         return;
     }
 
-    // Analyze Conflicts
-    tempStaffData = parsedData;
-    const existingEmails = new Set(staffData.map(s => s.email.toLowerCase()));
-    tempUniqueStaff = parsedData.filter(s => !existingEmails.has(s.email.toLowerCase()));
+    // Analyze Conflicts (case-insensitive & duplicate-safe)
+    tempStaffData = cleanParsed;
+    tempUniqueStaff = mergeUniqueStaffLists(staffData, cleanParsed).added;
 
     // Show Modal
     document.getElementById('staff-existing-count').textContent = staffData.length;
-    document.getElementById('staff-new-count').textContent = parsedData.length;
+    document.getElementById('staff-new-count').textContent = cleanParsed.length;
     document.getElementById('staff-unique-count').textContent = tempUniqueStaff.length;
 
+    setStaffImportBusy(false);
     window.openModal('staff-conflict-modal');
 }
 
 // 5. Modal Button Listeners
 document.getElementById('btn-staff-merge').addEventListener('click', async () => {
-    if (tempUniqueStaff.length === 0) {
+    if (isStaffImportInProgress) return;
+
+    const { merged, added } = mergeUniqueStaffLists(staffData, tempUniqueStaff);
+    if (added.length === 0) {
+        window.closeStaffConflictModal();
         await UiModal.alert("No new unique staff to add.");
-        window.closeModal('staff-conflict-modal');
         return;
     }
 
-    staffData = [...staffData, ...tempUniqueStaff];
-    await syncStaffToCloud();
+    const mergeBtn = document.getElementById('btn-staff-merge');
+    const prevStaffData = [...staffData];
+    setStaffImportBusy(true, mergeBtn, `⏳ Importing ${added.length}...`);
 
-    // Optional: Grant access if using whitelist
-    if (typeof addStaffAccess === 'function') {
-        for (const s of tempUniqueStaff) { await addStaffAccess(s.email); }
+    try {
+        staffData = merged;
+        refreshStaffMap();
+        tempUniqueStaff = [];
+        tempStaffData = [];
+
+        const saved = await syncStaffToCloud();
+        if (!saved) {
+            staffData = prevStaffData;
+            refreshStaffMap();
+            window.closeModal('staff-conflict-modal');
+            await UiModal.alert("❌ Failed to save staff data to the cloud. Please try again.");
+            return;
+        }
+
+        const permRes = await addStaffAccessBulk(added.map(s => s.email));
+
+        window.closeModal('staff-conflict-modal');
+        renderStaffTable();
+        updateAdminUI();
+        if (permRes && !permRes.ok) {
+            await UiModal.alert(`✅ Added ${added.length} new staff members, but permission sync had an issue. Please click "Sync Permissions".`);
+        } else {
+            await UiModal.alert(`✅ Successfully added ${added.length} new staff members.`);
+        }
+    } catch (e) {
+        console.error("Bulk staff merge failed:", e);
+        staffData = prevStaffData;
+        refreshStaffMap();
+        window.closeModal('staff-conflict-modal');
+        await UiModal.alert("❌ Failed to import staff: " + (e?.message || e));
+    } finally {
+        setStaffImportBusy(false);
     }
-
-    await UiModal.alert(`✅ Successfully added ${tempUniqueStaff.length} new staff members.`);
-    window.closeModal('staff-conflict-modal');
-    renderStaffTable();
-    updateAdminUI();
 });
 
 // 5. Replace Logic (Overwrite Database) - FIXED
 document.getElementById('btn-staff-replace').addEventListener('click', async () => {
-    if (await UiModal.confirm("⚠️ WARNING: This will DELETE all existing staff data and replace it with the CSV data.\n\nAre you sure?")) {
-        staffData = tempStaffData;
-        await syncStaffToCloud();
+    if (isStaffImportInProgress) return;
 
-        // *** FIX: Grant Access to New List ***
-        if (typeof addStaffAccess === 'function') {
-            // Optional: Clear old access list first if you want strict replacement
-            // For now, we just ensure new people get access
-            let count = 0;
-            for (const s of staffData) {
-                await addStaffAccess(s.email);
-                count++;
-            }
-            console.log(`Access granted to ${count} staff.`);
+    const incomingClean = deduplicateStaffByEmail(tempStaffData);
+    if (incomingClean.length === 0) {
+        window.closeStaffConflictModal();
+        await UiModal.alert("No valid CSV staff data pending import.");
+        return;
+    }
+
+    const replaceBtn = document.getElementById('btn-staff-replace');
+    setStaffImportBusy(true);
+    let prevStaffData = [...staffData];
+
+    try {
+        const confirmed = await UiModal.confirm("⚠️ WARNING: This will DELETE all existing staff data and replace it with the CSV data.\n\nAre you sure?");
+        if (!confirmed) return;
+
+        setStaffImportBusy(true, replaceBtn, `⏳ Replacing (${incomingClean.length})...`);
+        prevStaffData = [...staffData];
+        staffData = incomingClean;
+        refreshStaffMap();
+        tempStaffData = [];
+        tempUniqueStaff = [];
+
+        const saved = await syncStaffToCloud(null, { overwrite: true });
+        if (!saved) {
+            staffData = prevStaffData;
+            refreshStaffMap();
+            window.closeModal('staff-conflict-modal');
+            await UiModal.alert("❌ Failed to replace staff data in the cloud. Please try again.");
+            return;
         }
-        // **************************************
 
-        await UiModal.alert("✅ Database replaced successfully & Permissions updated.");
+        const permRes = await addStaffAccessBulk(incomingClean.map(s => s.email));
+
         window.closeModal('staff-conflict-modal');
         renderStaffTable();
         updateAdminUI();
+        if (permRes && !permRes.ok) {
+            await UiModal.alert(`✅ Replaced staff database with ${incomingClean.length} members, but permission sync had an issue. Please click "Sync Permissions".`);
+        } else {
+            await UiModal.alert("✅ Database replaced successfully & Permissions updated.");
+        }
+    } catch (e) {
+        console.error("Bulk staff replace failed:", e);
+        staffData = prevStaffData;
+        refreshStaffMap();
+        window.closeModal('staff-conflict-modal');
+        await UiModal.alert("❌ Failed to replace staff database: " + (e?.message || e));
+    } finally {
+        setStaffImportBusy(false);
     }
 });
 
@@ -9349,15 +9471,10 @@ window.syncAllStaffPermissions = async function () {
     const originalText = btn ? btn.innerHTML : "Sync Permissions";
     if (btn) { btn.disabled = true; btn.innerHTML = "Syncing..."; }
 
-    let count = 0;
     try {
-        for (const staff of staffData) {
-            if (staff.email && staff.email.includes('@')) {
-                await addStaffAccess(staff.email);
-                count++;
-            }
-        }
-        await UiModal.alert(`✅ Success! Permissions verified/added for ${count} staff members.`);
+        const permRes = await addStaffAccessBulk(staffData.map(s => s.email));
+        if (!permRes.ok) throw permRes.error || new Error("Failed to sync permissions");
+        await UiModal.alert(`✅ Success! Permissions verified/added for ${permRes.count} staff members.`);
     } catch (e) {
         console.error(e);
         await UiModal.alert("Error syncing permissions: " + e.message);

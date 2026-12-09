@@ -671,3 +671,53 @@ export function findPreviousSlotKeys(slotsMap, cutoffYmd, { skipWithAttendance =
     matches.sort((a, b) => a.slotYmd.localeCompare(b.slotYmd) || a.key.localeCompare(b.key));
     return matches.map((item) => item.key);
 }
+
+/**
+ * Deduplicates staff records case-insensitively by trimmed `email` while
+ * preserving the first record for each email (and keeping records without email).
+ */
+export function deduplicateStaffByEmail(staffList = []) {
+    if (!Array.isArray(staffList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of staffList) {
+        if (!item || typeof item !== 'object') continue;
+        const rawEmail = typeof item.email === 'string' ? item.email.trim() : '';
+        const normEmail = rawEmail.toLowerCase();
+        if (!normEmail) {
+            out.push(item);
+            continue;
+        }
+        if (seen.has(normEmail)) continue;
+        seen.add(normEmail);
+        out.push(rawEmail === item.email ? item : { ...item, email: rawEmail });
+    }
+    return out;
+}
+
+/**
+ * Merges incoming staff records into existing staff records without ever
+ * duplicating emails (case-insensitive). Returns `{ merged, added }`.
+ */
+export function mergeUniqueStaffLists(existingStaff = [], incomingStaff = []) {
+    const existingClean = deduplicateStaffByEmail(existingStaff);
+    const incomingClean = deduplicateStaffByEmail(incomingStaff);
+    const existingSet = new Set();
+    for (const item of existingClean) {
+        const em = typeof item?.email === 'string' ? item.email.trim().toLowerCase() : '';
+        if (em) existingSet.add(em);
+    }
+
+    const added = [];
+    for (const item of incomingClean) {
+        const em = typeof item?.email === 'string' ? item.email.trim().toLowerCase() : '';
+        if (em && existingSet.has(em)) continue;
+        if (em) existingSet.add(em);
+        added.push(item);
+    }
+
+    return {
+        merged: [...existingClean, ...added],
+        added
+    };
+}

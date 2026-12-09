@@ -19,7 +19,9 @@ import {
     parseImageDataUrl,
     hasEmailMatch,
     parseSlotKeyToIsoDate,
-    findPreviousSlotKeys
+    findPreviousSlotKeys,
+    deduplicateStaffByEmail,
+    mergeUniqueStaffLists
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -496,4 +498,58 @@ test('parseSlotKeyToIsoDate, findPreviousSlotKeys, and hasEmailMatch support bul
 
     const invigSrc = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.js'), 'utf8');
     assert.match(invigSrc, /\bdeleteDoc\b.*from\s+["']\.\/supabase-bridge\.js["']/s);
+});
+
+test('deduplicateStaffByEmail and mergeUniqueStaffLists prevent duplicate faculty imports across repeated clicks', () => {
+    const existing = [
+        { name: 'REJI T', email: 'rejiaran@gmail.com', dutiesDone: 3 },
+        { name: 'REJI T DUP', email: ' REJIARAN@gmail.com ', dutiesDone: 0 }
+    ];
+    const csvBatch = [
+        { name: 'REJI T CSV', email: 'Rejiaran@Gmail.com' },
+        { name: 'JISHA K K', email: ' jishukrishnadas@gmail.com ' },
+        { name: 'JISHA DUP', email: 'JISHUKRISHNADAS@GMAIL.COM' },
+        { name: 'JOSNA RAJAN', email: 'josnabiju@gmail.com' }
+    ];
+
+    const dedupedExisting = deduplicateStaffByEmail(existing);
+    assert.equal(dedupedExisting.length, 1);
+    assert.equal(dedupedExisting[0].dutiesDone, 3);
+
+    // First merge imports only the 2 net-new unique faculty
+    const firstMerge = mergeUniqueStaffLists(existing, csvBatch);
+    assert.equal(firstMerge.added.length, 2);
+    assert.deepEqual(firstMerge.added.map((s) => s.email), ['jishukrishnadas@gmail.com', 'josnabiju@gmail.com']);
+    assert.equal(firstMerge.merged.length, 3);
+
+    // Simulated accidental second click / repeat merge adds 0 rows and keeps total at 3
+    const secondMerge = mergeUniqueStaffLists(firstMerge.merged, csvBatch);
+    assert.equal(secondMerge.added.length, 0);
+    assert.equal(secondMerge.merged.length, 3);
+
+    // Structural wiring checks in invigilation.js & invigilation.html
+    const invigSrc = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.js'), 'utf8');
+    const invigHtml = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.html'), 'utf8');
+    assert.match(invigSrc, /\bdeduplicateStaffByEmail\b/);
+    assert.match(invigSrc, /\bmergeUniqueStaffLists\b/);
+    assert.match(invigSrc, /\bisStaffImportInProgress\b/);
+    assert.match(invigSrc, /\baddStaffAccessBulk\b/);
+    assert.match(invigSrc, /syncStaffToCloud\(null,\s*\{\s*overwrite:\s*true\s*\}\)/);
+    assert.match(invigHtml, /id="btn-staff-cancel"/);
+
+    // Verify modal closes BEFORE completion UiModal.alert in both merge and replace handlers
+    const mergeStart = invigSrc.indexOf("getElementById('btn-staff-merge').addEventListener");
+    const replaceStart = invigSrc.indexOf("getElementById('btn-staff-replace').addEventListener");
+    const replaceEnd = invigSrc.indexOf('openManageHistoricalDataModal', replaceStart);
+    assert.ok(mergeStart !== -1 && replaceStart > mergeStart && replaceEnd > replaceStart);
+
+    const mergeSection = invigSrc.slice(mergeStart, replaceStart);
+    const mergeCloseIdx = mergeSection.indexOf("window.closeModal('staff-conflict-modal')");
+    const mergeAlertIdx = mergeSection.indexOf('Successfully added');
+    assert.ok(mergeCloseIdx !== -1 && mergeAlertIdx !== -1 && mergeCloseIdx < mergeAlertIdx, 'merge must close modal before completion alert');
+
+    const replaceSection = invigSrc.slice(replaceStart, replaceEnd);
+    const replaceCloseIdx = replaceSection.indexOf("window.closeModal('staff-conflict-modal')");
+    const replaceAlertIdx = replaceSection.indexOf('Database replaced successfully');
+    assert.ok(replaceCloseIdx !== -1 && replaceAlertIdx !== -1 && replaceCloseIdx < replaceAlertIdx, 'replace must close modal before completion alert');
 });
