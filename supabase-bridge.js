@@ -16,7 +16,9 @@ import {
     applyQueryConstraints,
     normalizeStoragePath,
     buildRowPayload,
-    createAuthStorageAdapter
+    createAuthStorageAdapter,
+    applyDocRealtimePayload,
+    applyCollectionRealtimePayloads
 } from './supabase-bridge-core.js';
 
 const STORAGE_BUCKET = 'examflow-storage';
@@ -588,22 +590,86 @@ export function onSnapshot(target, onNext, onError) {
     const sb = getSupabase();
     const isDoc = target._kind === 'doc';
     const info = target._info;
+    const constraints = !isDoc && target._kind === 'query' ? target._constraints : [];
+    const colSegments = info.segments;
     let disposed = false;
     let debounceTimer = null;
+    let hydrated = false;
+    let isFetching = false;
+    let sawRealtimeDuringFetch = false;
+    const cachedRows = new Map();
+    const pendingPayloads = [];
+
+    const emitCollectionRows = (matched) => {
+        const docSnaps = matched.map((row) => {
+            const ref = doc(dbSingleton, ...colSegments, row.id);
+            return makeDocSnapshot(ref, true, row.data);
+        });
+        onNext(makeQuerySnapshot(docSnaps));
+    };
+
+    const flushRealtimeQueue = async () => {
+        if (disposed || !hydrated || isFetching) {
+            sawRealtimeDuringFetch = true;
+            return;
+        }
+        const batch = pendingPayloads.splice(0, pendingPayloads.length);
+        if (batch.length === 0) return;
+
+        if (isDoc) {
+            let lastResult = null;
+            for (const payload of batch) {
+                const res = applyDocRealtimePayload(info, payload);
+                if (res.ignored) continue;
+                lastResult = res;
+            }
+            if (!lastResult) return;
+            if (!lastResult.handled) {
+                await emitCurrent();
+                return;
+            }
+            if (!disposed) {
+                onNext(makeDocSnapshot(target, lastResult.exists, lastResult.data));
+            }
+            return;
+        }
+
+        const colRes = applyCollectionRealtimePayloads(cachedRows, info, batch, constraints);
+        if (colRes.needsRefetch) {
+            await emitCurrent();
+            return;
+        }
+        if (colRes.changed && !disposed) {
+            emitCollectionRows(colRes.rows);
+        }
+    };
 
     const emitCurrent = async () => {
         if (disposed) return;
+        isFetching = true;
+        sawRealtimeDuringFetch = false;
         try {
             if (isDoc) {
                 const snap = await getDoc(target);
+                hydrated = true;
                 if (!disposed) onNext(snap);
             } else {
-                const snap = await getDocs(target);
-                if (!disposed) onNext(snap);
+                const matched = await fetchCollectionRows(info, constraints);
+                cachedRows.clear();
+                matched.forEach((row) => cachedRows.set(row.id, row));
+                hydrated = true;
+                if (!disposed) emitCollectionRows(matched);
             }
         } catch (err) {
             if (!disposed && typeof onError === 'function') onError(err);
             else console.error('onSnapshot fetch error:', err);
+        } finally {
+            isFetching = false;
+            if (!disposed && hydrated && (sawRealtimeDuringFetch || pendingPayloads.length > 0)) {
+                sawRealtimeDuringFetch = false;
+                if (debounceTimer) clearTimeout(debounceTimer);
+                debounceTimer = setTimeout(flushRealtimeQueue, 120);
+            }
         }
     };
 
@@ -625,14 +691,20 @@ export function onSnapshot(target, onNext, onError) {
                     const changedId = payload.new?.[info.pkCol] ?? payload.old?.[info.pkCol];
                     if (changedId !== undefined && changedId !== info.docId) return;
                 }
+                pendingPayloads.push(payload);
+                if (isFetching || !hydrated) {
+                    sawRealtimeDuringFetch = true;
+                    return;
+                }
                 if (debounceTimer) clearTimeout(debounceTimer);
-                debounceTimer = setTimeout(emitCurrent, 120);
+                debounceTimer = setTimeout(flushRealtimeQueue, 120);
             }
         )
         .subscribe();
 
     return () => {
         disposed = true;
+        pendingPayloads.length = 0;
         if (debounceTimer) clearTimeout(debounceTimer);
         sb.removeChannel(channel);
     };

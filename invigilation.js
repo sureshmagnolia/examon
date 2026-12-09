@@ -98,6 +98,10 @@ let collegeSettings = {};
 let designationsConfig = {};
 let rolesConfig = {};
 let allowEmptySlotsSyncUntil = 0;
+const checkedLegacyShardsColleges = new Set();
+const VISIBILITY_PAUSE_GRACE_MS = 2 * 60 * 1000;
+let visibilityPauseTimer = null;
+let listenersPausedByVisibility = false;
 
 function findStaffByEmail(email) {
     const norm = String(email || '').trim().toLowerCase();
@@ -276,6 +280,10 @@ function resetInactivityTimer() {
 
 function stopAllInvigilationListeners() {
     console.log("🛑 Stopping all active Firestore listeners...");
+    if (visibilityPauseTimer) {
+        clearTimeout(visibilityPauseTimer);
+        visibilityPauseTimer = null;
+    }
     if (cloudUnsubscribe) cloudUnsubscribe();
     if (slotsUnsubscribe) slotsUnsubscribe();
     if (staffUnsubscribe) staffUnsubscribe();
@@ -290,6 +298,7 @@ function stopAllInvigilationListeners() {
 }
 
 function pauseInvigilationSession() {
+    listenersPausedByVisibility = false;
     stopAllInvigilationListeners();
 
     // Create Pause Overlay
@@ -568,16 +577,19 @@ function setupLiveSync(collegeId, mode) {
                 if (data.examInvigilationSlots && data.examInvigilationSlots !== '{}') {
                     migrateOldSlotsData(collegeId, data.examInvigilationSlots);
                 }
-                // 2. Check failed monthly shards (slots_data)
-                const legacyShardsRef = collection(db, "colleges", collegeId, "slots_data");
-                getDocs(legacyShardsRef).then(snap => {
-                    if (!snap.empty) {
-                        console.log("♻️ Found monthly shards. Re-migrating to daily shards...");
-                        let combined = {};
-                        snap.forEach(s => Object.assign(combined, JSON.parse(s.data().data || '{}')));
-                        migrateOldSlotsData(collegeId, JSON.stringify(combined), true);
-                    }
-                });
+                // 2. Check failed monthly shards (slots_data) at most once per college session
+                if (!checkedLegacyShardsColleges.has(collegeId)) {
+                    checkedLegacyShardsColleges.add(collegeId);
+                    const legacyShardsRef = collection(db, "colleges", collegeId, "slots_data");
+                    getDocs(legacyShardsRef).then(snap => {
+                        if (!snap.empty) {
+                            console.log("♻️ Found monthly shards. Re-migrating to daily shards...");
+                            let combined = {};
+                            snap.forEach(s => Object.assign(combined, JSON.parse(s.data().data || '{}')));
+                            migrateOldSlotsData(collegeId, JSON.stringify(combined), true);
+                        }
+                    }).catch(() => {});
+                }
             } else {
                 // Staff mode: just load legacy if shards are empty
                 if (Object.keys(invigilationSlots).length === 0 && data.examInvigilationSlots && data.examInvigilationSlots !== '{}') {
@@ -655,28 +667,30 @@ function setupLiveSync(collegeId, mode) {
         if (!snap.empty) {
             console.log("📡 Staff Portal: Session Data Updated Live.");
 
-            // 🔄 SYNC INCOMING DATA TO LOCAL STORAGE (Crucial Link)
-            snap.docs.forEach(doc => {
-                const data = doc.data();
-                const sKey = `${data.date} | ${data.time}`;
-                
-                // Update Local Invigilator Mapping
-                const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
-                allInvig[sKey] = data.invigilatorMapping || {};
-                localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig));
-                
-                  // Update Local Room Allotment (For Capacity/Stats)
-                  const allRooms = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                  allRooms[sKey] = data.roomAllotment || [];
-                  localStorage.setItem('examRoomAllotment', JSON.stringify(allRooms));
+            // 🔄 SYNC INCOMING DATA TO LOCAL STORAGE ONCE PER SNAPSHOT
+            const allInvig = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+            const allRooms = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+            const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+            let scribesUpdated = false;
 
-                  // 🛡️ [SYNC] Update Scribe Allotments for Staffing Ratios
-                  const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-                  if (data.scribeAllotment) {
-                      allScribes[sKey] = data.scribeAllotment;
-                      localStorage.setItem('examScribeAllotment', JSON.stringify(allScribes));
-                  }
+            snap.docs.forEach(docSnap => {
+                const data = docSnap.data();
+                const sKey = `${data.date} | ${data.time}`;
+                allInvig[sKey] = data.invigilatorMapping || {};
+                allRooms[sKey] = data.roomAllotment || [];
+                if (data.scribeAllotment) {
+                    allScribes[sKey] = data.scribeAllotment;
+                    scribesUpdated = true;
+                }
             });
+
+            try {
+                localStorage.setItem('examInvigilatorMapping', JSON.stringify(allInvig));
+                localStorage.setItem('examRoomAllotment', JSON.stringify(allRooms));
+                if (scribesUpdated) {
+                    localStorage.setItem('examScribeAllotment', JSON.stringify(allScribes));
+                }
+            } catch (_) {}
 
             if (isAdmin) {
                 renderAdminTodayStats();
@@ -691,20 +705,34 @@ function setupLiveSync(collegeId, mode) {
 
 }
 
-// 🧠 SMART PAUSE: Page Visibility API
-// Executes all active listeners if the browser tab is hidden to save massive costs!
+// 🧠 SMART PAUSE: Page Visibility API with grace cooldown
+// Only pauses listeners after tab stays hidden >2 minutes so brief tab switches don't trigger full re-syncs.
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
-        console.log("🙈 Tab hidden. Pausing live Invigilation sync...");
-        if (typeof cloudUnsubscribe !== 'undefined' && cloudUnsubscribe) { cloudUnsubscribe(); cloudUnsubscribe = null; }
-        if (typeof slotsUnsubscribe !== 'undefined' && slotsUnsubscribe) { slotsUnsubscribe(); slotsUnsubscribe = null; }
-        if (typeof staffUnsubscribe !== 'undefined' && staffUnsubscribe) { staffUnsubscribe(); staffUnsubscribe = null; }
-        if (typeof sessionsUnsubscribe !== 'undefined' && sessionsUnsubscribe) { sessionsUnsubscribe(); sessionsUnsubscribe = null; }
-        if (typeof presenceUnsubscribe !== 'undefined' && presenceUnsubscribe) { presenceUnsubscribe(); presenceUnsubscribe = null; }
+        if (visibilityPauseTimer || listenersPausedByVisibility) return;
+        if (!currentCollegeId || !currentUser || document.getElementById('session-paused-overlay')) return;
+        visibilityPauseTimer = setTimeout(() => {
+            visibilityPauseTimer = null;
+            if (document.visibilityState === "hidden" && currentCollegeId && currentUser && !document.getElementById('session-paused-overlay')) {
+                console.log("🙈 Tab hidden >2m. Pausing live Invigilation sync...");
+                listenersPausedByVisibility = true;
+                stopAllInvigilationListeners();
+            }
+        }, VISIBILITY_PAUSE_GRACE_MS);
     } else {
-        console.log("👀 Tab active. Resuming live Invigilation sync...");
-        if (typeof currentCollegeId !== 'undefined' && currentCollegeId && typeof currentUser !== 'undefined' && currentUser) {
-            setupLiveSync(currentCollegeId, typeof isAdmin !== 'undefined' && isAdmin ? 'admin' : 'staff');
+        if (visibilityPauseTimer) {
+            clearTimeout(visibilityPauseTimer);
+            visibilityPauseTimer = null;
+        }
+        if (listenersPausedByVisibility) {
+            listenersPausedByVisibility = false;
+            if (!document.getElementById('session-paused-overlay') && typeof currentCollegeId !== 'undefined' && currentCollegeId && typeof currentUser !== 'undefined' && currentUser) {
+                console.log("👀 Tab active after pause. Resuming live Invigilation sync...");
+                setupLiveSync(currentCollegeId, typeof isAdmin !== 'undefined' && isAdmin ? 'admin' : 'staff');
+                if (typeof window.resumeLivePresenceListener === 'function') {
+                    window.resumeLivePresenceListener();
+                }
+            }
         }
     }
 });
@@ -12082,101 +12110,123 @@ window.startNewAcademicYear = async function() {
 
 
 // ==========================================
-// 🟢 LIVE STAFF PRESENCE SYSTEM (Final Corrected Version)
+// 🟢 LIVE STAFF PRESENCE SYSTEM (Quota-Optimized)
 // ==========================================
 let globalLiveUsers = {}; 
 let presenceUnsubscribe = null;
+let presenceVisibilityHandler = null;
+let presenceUnloadHandler = null;
+let lastPresenceSentAt = 0;
+let lastPresenceStatus = null;
+const PRESENCE_COOLDOWN_MS = 5 * 60 * 1000;
 
-// OPTIMIZED: Only fetches users active in the last 24 hours
-window.initLivePresence = function(myEmail, myName, isAdmin) {
+function startPresenceAdminListener() {
+    if (!currentCollegeId || !isAdmin) return;
+    console.log("🟢 Live Presence: Admin Mode (Optimized Listener)");
+
+    const yesterday = new Date();
+    yesterday.setHours(yesterday.getHours() - 24);
+
+    const presenceCol = collection(db, "colleges", currentCollegeId, "live_presence");
+    const q = query(presenceCol, where("lastSeen", ">", yesterday));
+
+    if (presenceUnsubscribe) presenceUnsubscribe();
+
+    presenceUnsubscribe = onSnapshot(q, (snapshot) => {
+        const now = Date.now();
+        globalLiveUsers = {}; 
+        let onlineCount = 0;
+
+        snapshot.forEach(docSnap => {
+            const data = docSnap.data();
+            if (!data.lastSeen || !data.email) return;
+
+            const normEmail = String(data.email).trim().toLowerCase();
+            const lastSeenTime = data.lastSeen.toMillis ? data.lastSeen.toMillis() : new Date(data.lastSeen).getTime();
+            const diffMinutes = (now - lastSeenTime) / 1000 / 60;
+
+            let resolvedStatus = 'offline';
+            if (data.status === 'offline') {
+                resolvedStatus = 'offline';
+            } else if (diffMinutes < 6) {
+                resolvedStatus = data.status || 'online';
+                if (resolvedStatus !== 'idle') onlineCount++;
+            } else if (diffMinutes < 30) {
+                resolvedStatus = 'idle';
+            }
+
+            globalLiveUsers[normEmail] = { status: resolvedStatus, device: data.device || 'Desktop', name: data.name };
+        });
+
+        updateLiveStaffWidget(onlineCount);
+
+        // Only refresh visible Staff Directory dots; avoid re-rendering Slots grid on presence updates
+        if (window.renderTimeout) clearTimeout(window.renderTimeout);
+        window.renderTimeout = setTimeout(() => {
+            const staffTab = document.getElementById('tab-content-staff');
+            if (staffTab && !staffTab.classList.contains('hidden') && typeof renderStaffTable === 'function') {
+                renderStaffTable();
+            }
+        }, 1500);
+    });
+}
+window.resumeLivePresenceListener = startPresenceAdminListener;
+
+// OPTIMIZED: Throttled writes + incremental listener updates
+window.initLivePresence = function(myEmail, myName, isAdminMode) {
     if (!currentCollegeId || !myEmail) return;
 
-    const myRef = doc(db, "colleges", currentCollegeId, "live_presence", myEmail);
+    const cleanEmail = String(myEmail).trim();
+    const myRef = doc(db, "colleges", currentCollegeId, "live_presence", cleanEmail);
     const platform = window.innerWidth < 768 ? "Mobile" : "Desktop";
     
-    const sendHeartbeat = (statusOverride) => {
+    const sendHeartbeat = (statusOverride, { force = false } = {}) => {
+        if (!currentCollegeId) return;
         const status = statusOverride || 'online';
+        const now = Date.now();
+        if (!force && lastPresenceStatus === status && (now - lastPresenceSentAt) < PRESENCE_COOLDOWN_MS) {
+            return;
+        }
+        lastPresenceStatus = status;
+        lastPresenceSentAt = now;
+        // Full doc write (no { merge: true }) skips redundant SELECT read in Supabase bridge
         setDoc(myRef, {
             name: myName,
-            email: myEmail,
-            lastSeen: serverTimestamp(), // Server-side time
+            email: cleanEmail,
+            lastSeen: serverTimestamp(),
             device: platform,
             status: status
-        }, { merge: true });
+        }).catch(() => {});
     };
 
+    sendHeartbeat('online', { force: true });
 
-    sendHeartbeat('online');
-    // Removed setInterval to prevent endless background Firestore writes
+    if (presenceUnloadHandler) window.removeEventListener('beforeunload', presenceUnloadHandler);
+    if (presenceVisibilityHandler) document.removeEventListener('visibilitychange', presenceVisibilityHandler);
 
-    window.addEventListener('beforeunload', () => sendHeartbeat('offline'));
-    document.addEventListener('visibilitychange', () => {
+    presenceUnloadHandler = () => {
+        if (lastPresenceStatus !== 'offline') sendHeartbeat('offline', { force: true });
+    };
+    presenceVisibilityHandler = () => {
+        if (document.visibilityState === 'visible') {
+            sendHeartbeat('online');
+        }
+    };
 
-        if (document.visibilityState === 'hidden') sendHeartbeat('idle');
-        else sendHeartbeat('online');
-    });
+    window.addEventListener('beforeunload', presenceUnloadHandler);
+    document.addEventListener('visibilitychange', presenceVisibilityHandler);
 
-    // --- ADMIN LISTENER OPTIMIZATION ---
-    if (isAdmin) {
-        console.log("🟢 Live Presence: Admin Mode (Optimized Listener)");
-        
-        // 1. Calculate Timestamp for "24 Hours Ago"
-        // We only want to download docs of people who have been active recently.
-        const yesterday = new Date();
-        yesterday.setHours(yesterday.getHours() - 24);
-
-        const presenceCol = collection(db, "colleges", currentCollegeId, "live_presence");
-        
-        // 2. Create Query: lastSeen > yesterday
-        const q = query(presenceCol, where("lastSeen", ">", yesterday));
-
-        if (presenceUnsubscribe) presenceUnsubscribe();
-        
-        // 🚫 FIXED COST LEAK: Replaced expensive 60s polling with efficient onSnapshot.
-        // onSnapshot only downloads data when someone's status ACTUALLY changes.
-        presenceUnsubscribe = onSnapshot(q, (snapshot) => {
-            const now = Date.now();
-            globalLiveUsers = {}; 
-            let onlineCount = 0;
-
-            snapshot.forEach(doc => {
-                const data = doc.data();
-                if (!data.lastSeen) return;
-
-                // Handle Firestore Timestamp vs Date
-                const lastSeenTime = data.lastSeen.toMillis ? data.lastSeen.toMillis() : new Date(data.lastSeen).getTime();
-                const diffMinutes = (now - lastSeenTime) / 1000 / 60;
-
-                if (data.status === 'offline') {
-                     globalLiveUsers[data.email] = { status: 'offline', device: data.device || 'Desktop' };
-                } else if (diffMinutes < 6) { 
-                    globalLiveUsers[data.email] = { status: data.status || 'online', device: data.device || 'Desktop' };
-                    if (data.status !== 'idle') onlineCount++;
-                } else if (diffMinutes < 30) {
-                    globalLiveUsers[data.email] = { status: 'idle', device: data.device || 'Desktop' };
-                } else {
-                    globalLiveUsers[data.email] = { status: 'offline', device: data.device || 'Desktop' };
-                }
-            });
-
-            updateLiveStaffWidget(onlineCount);
-            
-            // Debounced Render (prevent spam updates)
-            if (window.renderTimeout) clearTimeout(window.renderTimeout);
-            window.renderTimeout = setTimeout(() => {
-                if (typeof renderSlotsGridAdmin === 'function') renderSlotsGridAdmin();
-                if (typeof renderStaffTable === 'function') renderStaffTable(); 
-            }, 500);
-        }); // Close onSnapshot listener
-
+    if (isAdminMode) {
+        startPresenceAdminListener();
     } else {
-        console.log("🟢 Live Presence: Staff Mode (Broadcasting only)");
+        console.log("🟢 Live Presence: Staff Mode (Throttled broadcast)");
     }
 };
 
 // 2. HELPER: Get Status Dot
 window.getLiveStatusIcon = function(email) {
-    const user = globalLiveUsers[email];
+    const key = String(email || '').trim().toLowerCase();
+    const user = globalLiveUsers[key] || globalLiveUsers[email];
     if (!user) return `<span class="text-gray-300 opacity-20" title="Offline">⚪</span>`;
 
     if (user.status === 'online') {
@@ -12220,7 +12270,7 @@ window.showLiveStaffModal = function() {
     const online = [];
     Object.keys(globalLiveUsers).forEach(email => {
         const u = globalLiveUsers[email];
-        const staffRec = staffData.find(s => s.email === email);
+        const staffRec = findStaffByEmail(email);
         const name = staffRec ? staffRec.name : (u.name || email.split('@')[0]);
         if (u.status === 'online') online.push({name, device: u.device});
     });

@@ -21,7 +21,9 @@ import {
     parseSlotKeyToIsoDate,
     findPreviousSlotKeys,
     deduplicateStaffByEmail,
-    mergeUniqueStaffLists
+    mergeUniqueStaffLists,
+    applyDocRealtimePayload,
+    applyCollectionRealtimePayloads
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -552,4 +554,88 @@ test('deduplicateStaffByEmail and mergeUniqueStaffLists prevent duplicate facult
     const replaceCloseIdx = replaceSection.indexOf("window.closeModal('staff-conflict-modal')");
     const replaceAlertIdx = replaceSection.indexOf('Database replaced successfully');
     assert.ok(replaceCloseIdx !== -1 && replaceAlertIdx !== -1 && replaceCloseIdx < replaceAlertIdx, 'replace must close modal before completion alert');
+});
+
+test('applyDocRealtimePayload and applyCollectionRealtimePayloads patch onSnapshot cache incrementally without full refetches', () => {
+    const docInfo = resolveDocumentPath(['colleges', 'c1', 'system_data', 'staff']);
+
+    assert.deepEqual(
+        applyDocRealtimePayload(docInfo, {
+            eventType: 'UPDATE',
+            new: { college_id: 'c1', doc_id: 'slots', data: { other: 1 } }
+        }),
+        { handled: true, ignored: true }
+    );
+    assert.deepEqual(
+        applyDocRealtimePayload(docInfo, {
+            eventType: 'UPDATE',
+            new: { college_id: 'c1', doc_id: 'staff', data: { examStaffData: '[{"email":"a@gvc.edu"}]' } }
+        }),
+        { handled: true, ignored: false, exists: true, data: { examStaffData: '[{"email":"a@gvc.edu"}]' } }
+    );
+    assert.deepEqual(
+        applyDocRealtimePayload(docInfo, {
+            eventType: 'DELETE',
+            old: { college_id: 'c1', doc_id: 'staff' }
+        }),
+        { handled: true, ignored: false, exists: false, data: null }
+    );
+    assert.deepEqual(
+        applyDocRealtimePayload(docInfo, {
+            eventType: 'UPDATE',
+            new: { college_id: 'c1', doc_id: 'staff' }
+        }),
+        { handled: false }
+    );
+
+    const colInfo = resolveCollectionPath(['colleges', 'c1', 'slots_daily']);
+    const shardMap = new Map([
+        ['2026-12-09', { id: '2026-12-09', data: { data: '{"09.12.2026 | 10:00 AM":{}}' } }]
+    ]);
+    const colPatch = applyCollectionRealtimePayloads(shardMap, colInfo, [
+        { eventType: 'INSERT', new: { college_id: 'c1', shard_id: '2026-12-10', data: { data: '{"10.12.2026 | 10:00 AM":{}}' } } },
+        { eventType: 'DELETE', old: { college_id: 'c1', shard_id: '2026-12-09' } },
+        { eventType: 'INSERT', new: { college_id: 'other_college', shard_id: '2026-12-11', data: { data: '{}' } } }
+    ]);
+    assert.equal(colPatch.needsRefetch, false);
+    assert.equal(colPatch.changed, true);
+    assert.deepEqual(colPatch.rows.map((r) => r.id), ['2026-12-10']);
+
+    const presenceInfo = resolveCollectionPath(['colleges', 'c1', 'live_presence']);
+    const presenceMap = new Map();
+    const cutoff = new Date('2026-12-08T10:00:00.000Z');
+    const presenceRes = applyCollectionRealtimePayloads(
+        presenceMap,
+        presenceInfo,
+        [
+            { eventType: 'INSERT', new: { college_id: 'c1', doc_id: 'active@gvc.edu', data: { email: 'active@gvc.edu', lastSeen: '2026-12-09T10:00:00.000Z', status: 'online' } } },
+            { eventType: 'INSERT', new: { college_id: 'c1', doc_id: 'stale@gvc.edu', data: { email: 'stale@gvc.edu', lastSeen: '2026-12-07T10:00:00.000Z', status: 'online' } } }
+        ],
+        [{ type: 'where', field: 'lastSeen', op: '>', value: cutoff }]
+    );
+    assert.equal(presenceRes.needsRefetch, false);
+    assert.deepEqual(presenceRes.rows.map((r) => r.id), ['active@gvc.edu']);
+
+    const limitedFallback = applyCollectionRealtimePayloads(
+        shardMap,
+        colInfo,
+        [{ eventType: 'DELETE', old: { college_id: 'c1', shard_id: '2026-12-10' } }],
+        [{ type: 'limit', count: 10 }]
+    );
+    assert.equal(limitedFallback.needsRefetch, true);
+
+    const invigSrc = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.js'), 'utf8');
+    const bridgeSrc = fs.readFileSync(path.join(path.resolve('.'), 'supabase-bridge.js'), 'utf8');
+    assert.match(bridgeSrc, /\bapplyDocRealtimePayload\b/);
+    assert.match(bridgeSrc, /\bapplyCollectionRealtimePayloads\b/);
+    assert.match(invigSrc, /\bVISIBILITY_PAUSE_GRACE_MS\b/);
+    assert.match(invigSrc, /\bPRESENCE_COOLDOWN_MS\b/);
+    assert.match(invigSrc, /\bcheckedLegacyShardsColleges\b/);
+    assert.match(invigSrc, /\bresumeLivePresenceListener\b/);
+
+    const presenceFnStart = invigSrc.indexOf('function startPresenceAdminListener()');
+    const presenceFnEnd = invigSrc.indexOf('window.resumeLivePresenceListener', presenceFnStart);
+    assert.ok(presenceFnStart !== -1 && presenceFnEnd > presenceFnStart);
+    const presenceFnBody = invigSrc.slice(presenceFnStart, presenceFnEnd);
+    assert.equal(presenceFnBody.includes('renderSlotsGridAdmin'), false, 'presence listener must not re-render slots grid');
 });

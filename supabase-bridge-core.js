@@ -721,3 +721,82 @@ export function mergeUniqueStaffLists(existingStaff = [], incomingStaff = []) {
         added
     };
 }
+
+/**
+ * Evaluates a single Supabase `postgres_changes` payload for a document listener.
+ * Returns `{ handled: true, ignored: true }` if for another row,
+ * `{ handled: true, ignored: false, exists, data }` when resolvable without a DB read,
+ * or `{ handled: false }` if the caller should fall back to `getDoc`.
+ */
+export function applyDocRealtimePayload(info, payload) {
+    if (!info || !payload) return { handled: false };
+    const changedId = payload.new?.[info.pkCol] ?? payload.old?.[info.pkCol];
+    if (changedId !== undefined && changedId !== info.docId) {
+        return { handled: true, ignored: true };
+    }
+    if (info.collegeId && info.table !== 'colleges') {
+        const rowCid = payload.new?.college_id ?? payload.old?.college_id;
+        if (rowCid !== undefined && rowCid !== null && rowCid !== info.collegeId) {
+            return { handled: true, ignored: true };
+        }
+    }
+
+    const eventType = String(payload.eventType || payload.type || '').toUpperCase();
+    if (eventType === 'DELETE' || (!payload.new && payload.old)) {
+        return { handled: true, ignored: false, exists: false, data: null };
+    }
+    if (payload.new && isPlainObject(payload.new.data)) {
+        return { handled: true, ignored: false, exists: true, data: payload.new.data };
+    }
+    return { handled: false };
+}
+
+/**
+ * Applies a batch of Supabase `postgres_changes` payloads incrementally onto
+ * an in-memory `Map<id, { id, data }>` and re-evaluates Firestore query constraints.
+ * Returns `{ needsRefetch: true }` when a full query refresh is safer (e.g. `limit` + `DELETE`
+ * or WAL payload without `data`).
+ */
+export function applyCollectionRealtimePayloads(rowsMap, info, payloads = [], constraints = []) {
+    if (!(rowsMap instanceof Map) || !info) {
+        return { needsRefetch: true };
+    }
+
+    const hasWindowConstraint = (constraints || []).some(
+        (c) => c && (c.type === 'limit' || c.type === 'limitToLast' || c.type === 'startAfter' || c.type === 'endBefore')
+    );
+
+    let changed = false;
+    for (const payload of (payloads || [])) {
+        if (!payload) continue;
+        if (info.collegeId && info.table !== 'colleges') {
+            const rowCid = payload.new?.college_id ?? payload.old?.college_id;
+            if (rowCid !== undefined && rowCid !== null && rowCid !== info.collegeId) {
+                continue;
+            }
+        }
+
+        const eventType = String(payload.eventType || payload.type || '').toUpperCase();
+        if (eventType === 'DELETE' || (!payload.new && payload.old)) {
+            if (hasWindowConstraint) return { needsRefetch: true };
+            const delId = payload.old?.[info.pkCol];
+            if (!delId) return { needsRefetch: true };
+            rowsMap.delete(delId);
+            changed = true;
+            continue;
+        }
+
+        const rowId = payload.new?.[info.pkCol];
+        if (!rowId || !isPlainObject(payload.new?.data) || hasWindowConstraint) {
+            return { needsRefetch: true };
+        }
+        rowsMap.set(rowId, { id: rowId, data: payload.new.data });
+        changed = true;
+    }
+
+    return {
+        needsRefetch: false,
+        changed,
+        rows: applyQueryConstraints(Array.from(rowsMap.values()), constraints)
+    };
+}
