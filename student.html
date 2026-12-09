@@ -47,14 +47,44 @@
         const CACHE_KEY_INDEX = "seating_index_cache";
         const CACHE_KEY_SESSIONS = "seating_sessions_data";
 
-        // ⚡ Preload cached index if available so gate display is instant on revisits
+        function applyStudentCollegeLogo(logoUrl) {
+            const logoEl = document.getElementById('student-college-logo');
+            if (!logoEl) return;
+            const custom = typeof logoUrl === 'string' ? logoUrl.trim() : '';
+            if (custom) {
+                logoEl.onerror = () => {
+                    logoEl.onerror = null;
+                    logoEl.src = './CollegeLogo2.png';
+                };
+                logoEl.src = custom;
+                logoEl.classList.remove('hidden');
+                return;
+            }
+            if (!logoEl.getAttribute('data-logo-fallback')) {
+                logoEl.setAttribute('data-logo-fallback', '1');
+                logoEl.onerror = () => {
+                    logoEl.onerror = null;
+                    logoEl.src = './CollegeLogo2.png';
+                    logoEl.classList.remove('hidden');
+                };
+                logoEl.onload = () => logoEl.classList.remove('hidden');
+                logoEl.src = `/api/college-logo?id=${encodeURIComponent(collegeId || 'default')}&fallback=student`;
+            }
+        }
+
+        // ⚡ Preload cached index if available so gate display & logo are instant on revisits
         try {
             const preCached = JSON.parse(localStorage.getItem(CACHE_KEY_INDEX));
             if (preCached && preCached.data) {
                 indexCache = preCached.data;
                 if (indexCache.collegeName) collegeName = indexCache.collegeName;
+                applyStudentCollegeLogo(indexCache.collegeLogo);
+            } else {
+                applyStudentCollegeLogo('');
             }
-        } catch(e) {}
+        } catch(e) {
+            applyStudentCollegeLogo('');
+        }
 
         function getGateLabel(mins) {
             if (mins >= 60 && mins % 60 === 0) {
@@ -186,6 +216,7 @@
                     indexCache = cachedIndex.data;
                     collegeName = indexCache.collegeName || "Exam Centre";
                     document.getElementById('college-name').textContent = collegeName;
+                    applyStudentCollegeLogo(indexCache.collegeLogo);
                     console.log("⚡ Index loaded from cache");
                 } else {
                     const indexSnap = await getDoc(doc(db, 'public_seating', collegeId));
@@ -194,6 +225,7 @@
                         localStorage.setItem(CACHE_KEY_INDEX, JSON.stringify({ timestamp: now, data: indexCache }));
                         collegeName = indexCache.collegeName || "Exam Centre";
                         document.getElementById('college-name').textContent = collegeName;
+                        applyStudentCollegeLogo(indexCache.collegeLogo);
                     }
                 }
                 updateGateBadgeDisplay();
@@ -616,8 +648,8 @@ function parseSessionTime(dateStr, timeStr) {
 <body class="bg-gray-50 min-h-screen flex flex-col items-center p-4 font-sans">
     <div class="w-full max-w-md">
         <div class="text-center mb-6 mt-2">
-            <!-- 🎓 College Logo Loading directly from your root directory -->
-            <img src="./CollegeLogo2.png" alt="College Logo" class="h-24 w-auto mx-auto mb-4 drop-shadow-md rounded-lg">
+            <!-- 🎓 Dynamic College Logo (Admin-uploaded or default fallback) -->
+            <img id="student-college-logo" src="/api/college-logo?fallback=student" alt="College Logo" class="h-24 w-auto mx-auto mb-4 drop-shadow-md rounded-lg object-contain hidden" onload="this.classList.remove('hidden');" onerror="this.onerror=null;this.src='./CollegeLogo2.png';this.classList.remove('hidden');">
             
             <h1 class="text-xl font-black text-gray-900 tracking-tight" id="college-name">Exam Centre</h1>
 

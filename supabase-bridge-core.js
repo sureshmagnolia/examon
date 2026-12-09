@@ -573,3 +573,39 @@ export function createAuthStorageAdapter({
         }
     };
 }
+
+/**
+ * Computes aspect-ratio-preserved draw geometry ("contain" fit centered inside a
+ * square PNG canvas of size `targetSize` with `padding` px margin on each side).
+ */
+export function computeContainFitRect(srcWidth, srcHeight, targetSize = 256, padding = 8) {
+    const sw = Number(srcWidth);
+    const sh = Number(srcHeight);
+    const size = Number(targetSize);
+    const pad = Math.max(0, Number(padding) || 0);
+    if (!(sw > 0) || !(sh > 0) || !(size > pad * 2)) {
+        throw new Error('Invalid image or target dimensions');
+    }
+    const inner = size - pad * 2;
+    const scale = Math.min(inner / sw, inner / sh);
+    const width = Math.max(1, Math.round(sw * scale));
+    const height = Math.max(1, Math.round(sh * scale));
+    const x = Math.round((size - width) / 2);
+    const y = Math.round((size - height) / 2);
+    return { x, y, width, height, targetSize: size };
+}
+
+const RASTER_DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+/**
+ * Parses and validates a raster image Base64 data URL (rejecting active formats like SVG).
+ */
+export function parseImageDataUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    const match = rawUrl.trim().match(RASTER_DATA_URL_RE);
+    if (!match) return null;
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const base64 = match[2].replace(/\s+/g, '');
+    if (!base64) return null;
+    return { mime, base64 };
+}

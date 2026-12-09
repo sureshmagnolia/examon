@@ -97,6 +97,56 @@ let collegeSettings = {};
 let designationsConfig = {};
 let rolesConfig = {};
 
+function getStoredCollegeLogo() {
+    if (collegeData && typeof collegeData.examCollegeLogo === 'string' && collegeData.examCollegeLogo.trim()) {
+        return collegeData.examCollegeLogo.trim();
+    }
+    try {
+        return (localStorage.getItem('examCollegeLogo') || '').trim();
+    } catch (_) {
+        return '';
+    }
+}
+
+function getCollegeLogoVersion() {
+    const logo = getStoredCollegeLogo();
+    if (!logo) return '0';
+    let h = 2166136261;
+    for (let i = 0; i < logo.length; i++) {
+        h ^= logo.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16);
+}
+
+function getCollegeLogoEmailUrl() {
+    const params = new URLSearchParams();
+    if (typeof currentCollegeId !== 'undefined' && currentCollegeId) {
+        params.set('id', currentCollegeId);
+    }
+    params.set('v', getCollegeLogoVersion());
+    return `${window.location.origin}/api/college-logo?${params.toString()}`;
+}
+
+function getCollegeLogoPrintSrc() {
+    return getStoredCollegeLogo() || 'CollegeLogo.png';
+}
+
+function loadLogoImage(src) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+    });
+}
+
+async function getCollegeLogoPdfSource() {
+    const stored = getStoredCollegeLogo();
+    if (stored) return stored;
+    return loadLogoImage('CollegeLogo.png');
+}
+
 
 let currentCalDate = new Date();
 let isAdmin = false;
@@ -654,6 +704,15 @@ document.addEventListener("visibilitychange", () => {
 // Helper to apply config (Shared by Cache & Live)
 function applyCollegeConfig(data, mode, triggerRender) {
     collegeData = data;
+    if (typeof collegeData.examCollegeLogo === 'string') {
+        try {
+            if (collegeData.examCollegeLogo.trim()) {
+                localStorage.setItem('examCollegeLogo', collegeData.examCollegeLogo.trim());
+            } else {
+                localStorage.removeItem('examCollegeLogo');
+            }
+        } catch (e) {}
+    }
     designationsConfig = JSON.parse(collegeData.invigDesignations || JSON.stringify(DEFAULT_DESIGNATIONS));
     const savedRoles = JSON.parse(collegeData.invigRoles || '{}');
     rolesConfig = { ...DEFAULT_ROLES, ...savedRoles };
@@ -4760,7 +4819,7 @@ function generateExchangeSellerEmail(seller, buyer, key) {
     return `
     <div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;max-width:600px;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;margin:0 auto;box-shadow:0 4px 6px -1px rgba(0,0,0,0.05);">
         <div style="background:#4f46e5;color:white;padding:24px 20px;text-align:center;">
-            <img src="${window.location.origin}/CollegeLogo.png" alt="Logo" style="height:50px;width:auto;margin-bottom:6px;display:inline-block;">
+            <img src="${getCollegeLogoEmailUrl()}" alt="Logo" style="height:50px;width:auto;margin-bottom:6px;display:inline-block;">
             <h2 style="margin:0;font-size:18px;text-transform:uppercase;letter-spacing:0.5px;color:#ffffff;">${college}</h2>
             <p style="margin:5px 0 0;font-size:13px;color:#e0e7ff;opacity:0.95;">Invigilation Duty Exchange • Relieved Confirmation</p>
         </div>
@@ -4843,7 +4902,7 @@ function generateExchangeBuyerEmail(seller, buyer, key) {
             return `
     <div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;max-width:600px;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;margin:0 auto;box-shadow:0 4px 6px -1px rgba(0,0,0,0.05);">
         <div style="background:#4f46e5;color:white;padding:24px 20px;text-align:center;">
-            <img src="${window.location.origin}/CollegeLogo.png" alt="Logo" style="height:50px;width:auto;margin-bottom:6px;display:inline-block;">
+            <img src="${getCollegeLogoEmailUrl()}" alt="Logo" style="height:50px;width:auto;margin-bottom:6px;display:inline-block;">
             <h2 style="margin:0;font-size:18px;text-transform:uppercase;letter-spacing:0.5px;color:#ffffff;">${college}</h2>
             <p style="margin:5px 0 0;font-size:13px;color:#e0e7ff;opacity:0.95;">Invigilation Duty • Assignment Confirmation</p>
         </div>
@@ -6122,6 +6181,7 @@ window.printFacultyPeriodReport = function() {
     const table = document.getElementById('faculty-period-table');
     if (table.classList.contains('hidden')) return UiModal.alert('Generate the report first.');
     const summary = document.getElementById('faculty-period-summary').textContent;
+
     const w = window.open('', '_blank');
     w.document.write(`<html><head><title>Faculty Period Report</title>
     <style>
@@ -6922,7 +6982,7 @@ window.generateProfessionalEmail = function(name, dutiesArray, title) {
     <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; background-color: #ffffff; margin: 0 auto;">
         <div style="background-color: #4f46e5; color: white; padding: 20px; text-align: center;">
             <!-- ✅ College Logo -->
-            <img src="${window.location.origin}/CollegeLogo.png" alt="Logo" style="height: 50px; width: auto; margin-bottom: 2px; display: inline-block;">
+            <img src="${getCollegeLogoEmailUrl()}" alt="Logo" style="height: 50px; width: auto; margin-bottom: 2px; display: inline-block;">
             <h2 style="margin: 0; font-size: 18px; text-transform: uppercase; letter-spacing: 0.5px;">${collegeName}</h2>
             <p style="margin: 5px 0 0; font-size: 13px; opacity: 0.9;">${safeTitle}</p>
         </div>
@@ -7619,7 +7679,7 @@ function generateDepartmentConsolidatedEmail(deptName, facultyData, weekNum, mon
 
         <!-- ✅ NEW: Header Block with Logo -->
         <div style="background-color: #4f46e5; color: white; padding: 20px; text-align: center; border-radius: 6px 6px 0 0; margin-bottom: 20px;">
-            <img src="${window.location.origin}/CollegeLogo.png" alt="Logo" style="height: 50px; width: auto; margin-bottom: 2px; display: inline-block;">
+            <img src="${getCollegeLogoEmailUrl()}" alt="Logo" style="height: 50px; width: auto; margin-bottom: 2px; display: inline-block;">
             <h2 style="margin: 0; font-size: 18px; text-transform: uppercase;">${collegeName}</h2>
             <p style="margin: 5px 0 0; font-size: 13px; opacity: 0.9;">Department Duty List</p>
         </div>
@@ -7674,7 +7734,7 @@ function generateDepartmentCompletionEmail(deptName, facultyData, dateStr) {
     return `
     <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 700px; border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden;">
         <div style="background-color: #4f46e5; color: white; padding: 20px; text-align: center;">
-            <img src="${window.location.origin}/CollegeLogo.png" alt="Logo" style="height: 45px; margin-bottom: 5px;">
+            <img src="${getCollegeLogoEmailUrl()}" alt="Logo" style="height: 45px; margin-bottom: 5px;">
             <h2 style="margin: 0; font-size: 16px; text-transform: uppercase;">${collegeName}</h2>
             <p style="margin: 5px 0 0; font-size: 12px; opacity: 0.9;">Duty Completion Report (Daily)</p>
         </div>
@@ -9289,6 +9349,9 @@ window.printDutyNotification = function (key) {
         return { no: idx + 1, name: nameDisplay, dept: staff.dept, phone: staff.phone || "-" };
     }));
 
+    const orderLogoSrc = getCollegeLogoPrintSrc();
+    const orderLogoSrcJson = JSON.stringify(orderLogoSrc);
+
     const w = window.open('', '_blank');
     w.document.write(`
         <html>
@@ -9328,7 +9391,7 @@ window.printDutyNotification = function (key) {
 
             <div id="preview-page" class="preview-page">
                 <div class="preview-header">
-                    <img src="CollegeLogo.png" style="width: 50px; display: block; margin: 0 auto 5px;">
+                    <img id="preview-college-logo" src="${orderLogoSrc}" style="width: 50px; display: block; margin: 0 auto 5px;">
                     <h1 style="font-size: 15pt; margin: 0;">GOVERNMENT VICTORIA COLLEGE, PALAKKAD</h1>
                     <p style="font-size: 8pt; margin: 2px 0;">Kerala, India, PIN 678001 | Affiliation: University of Calicut</p>
                     <p style="font-size: 8pt; margin: 2px 0;">Phone: 0491 2576773 | Email: victoriapkd@gmail.com</p>
@@ -9387,7 +9450,12 @@ function downloadVectorPDF() {
 
         // Add College Logo (Professional Size)
         try {
-            doc.addImage("CollegeLogo.png", "PNG", 96.5, 4, 17, 17);
+            const pdfLogoVal = ${orderLogoSrcJson};
+            const previewImg = document.getElementById('preview-college-logo');
+            const imgToDraw = (typeof pdfLogoVal === 'string' && pdfLogoVal.startsWith('data:'))
+                ? pdfLogoVal
+                : (previewImg && previewImg.complete && previewImg.naturalWidth > 0 ? previewImg : pdfLogoVal);
+            doc.addImage(imgToDraw, "PNG", 96.5, 4, 17, 17);
         } catch (e) { console.warn("Logo failed to load:", e); }
 
         doc.setFont("times", "bold");
@@ -12098,7 +12166,7 @@ window.downloadVacationPDF = function() {
     window.closeModal('vacation-report-modal');
 };
 
-window.downloadVacationCertificates = function() {
+window.downloadVacationCertificates = async function() {
     const startStr = document.getElementById('vac-start').value;
     const endStr = document.getElementById('vac-end').value;
 
@@ -12163,6 +12231,13 @@ window.downloadVacationCertificates = function() {
     // Sort by Dept, then Name
     certificatesData.sort((a, b) => a.dept.localeCompare(b.dept) || a.name.localeCompare(b.name));
 
+    let vacLogoSource = null;
+    try {
+        vacLogoSource = await getCollegeLogoPdfSource();
+    } catch (e) {
+        console.warn("Vacation certificate logo preload failed:", e);
+    }
+
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
 
@@ -12182,7 +12257,9 @@ window.downloadVacationCertificates = function() {
 
         // Logo (Professional Size)
         try {
-            doc.addImage("CollegeLogo.png", "PNG", 96.5, yOffset + 10, 17, 17);
+            if (vacLogoSource) {
+                doc.addImage(vacLogoSource, "PNG", 96.5, yOffset + 10, 17, 17);
+            }
         } catch (e) { console.warn("Logo failed to load:", e); }
 
         doc.setFont("times", "bold");
@@ -14515,12 +14592,7 @@ window.generateCertificateForAY = async function(acYear) {
     const pageHeight = doc.internal.pageSize.getHeight();
 
     // --- Helper: Load Image ---
-    const loadImage = (src) => new Promise((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = src;
-    });
+    const loadImage = loadLogoImage;
 
     try {
         // 1. Draw Borders
@@ -14531,7 +14603,7 @@ window.generateCertificateForAY = async function(acYear) {
 
         // 2. Add Logo & Watermark
         try {
-            const logo = await loadImage('CollegeLogo.png');
+            const logo = await loadImage(getCollegeLogoPrintSrc());
             doc.setGState(new doc.GState({ opacity: 0.04 }));
             doc.addImage(logo, 'PNG', pageWidth/2 - 45, pageHeight/2 - 45, 90, 90);
             doc.setGState(new doc.GState({ opacity: 1.0 }));

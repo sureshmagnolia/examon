@@ -14,12 +14,15 @@ import {
     applyQueryConstraints,
     normalizeStoragePath,
     buildRowPayload,
-    createAuthStorageAdapter
+    createAuthStorageAdapter,
+    computeContainFitRect,
+    parseImageDataUrl
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
 import { isSessionUnlockedForPublic } from '../api/public-seating.js';
 import cleanupHandler from '../api/cron/daily-cleanup.js';
+import collegeLogoHandler, { resolveLogoFallbackFile } from '../api/college-logo.js';
 
 function createMockRes() {
     const res = {
@@ -405,5 +408,54 @@ test('App HTML/JS files have zero remaining Firebase CDN references and load /ap
         const content = fs.readFileSync(path.join(root, jsFile), 'utf8');
         assert.equal(content.includes('gstatic.com/firebasejs'), false, `${jsFile} still references Firebase CDN`);
         assert.equal(content.includes('examflow-india.web.app'), false, `${jsFile} still hardcodes examflow-india.web.app`);
+    }
+});
+
+test('computeContainFitRect preserves aspect ratio inside padded square canvas and parseImageDataUrl validates raster MIME types', () => {
+    const wide = computeContainFitRect(1200, 400, 256, 8);
+    assert.deepEqual(wide, { x: 8, y: 88, width: 240, height: 80, targetSize: 256 });
+
+    const tall = computeContainFitRect(300, 900, 256, 8);
+    assert.deepEqual(tall, { x: 88, y: 8, width: 80, height: 240, targetSize: 256 });
+
+    const square = computeContainFitRect(512, 512, 256, 8);
+    assert.deepEqual(square, { x: 8, y: 8, width: 240, height: 240, targetSize: 256 });
+
+    assert.throws(() => computeContainFitRect(0, 100, 256, 8));
+
+    assert.deepEqual(parseImageDataUrl('data:image/png;base64,iVBORw0KGgo='), {
+        mime: 'image/png',
+        base64: 'iVBORw0KGgo='
+    });
+    assert.deepEqual(parseImageDataUrl('data:image/jpg;base64,/9j/4AAQ='), {
+        mime: 'image/jpeg',
+        base64: '/9j/4AAQ='
+    });
+    assert.equal(parseImageDataUrl('data:image/svg+xml;base64,PHN2Zz4='), null);
+    assert.equal(parseImageDataUrl('https://example.com/logo.png'), null);
+});
+
+test('api/college-logo serves fallback emblem PNG when Supabase is not configured and rejects non-GET requests', async () => {
+    assert.equal(resolveLogoFallbackFile('student'), 'CollegeLogo2.png');
+    assert.equal(resolveLogoFallbackFile(), 'CollegeLogo.png');
+
+    const postRes = createMockRes();
+    await collegeLogoHandler({ method: 'POST', query: {} }, postRes);
+    assert.equal(postRes.statusCode, 405);
+
+    const prevUrl = process.env.SUPABASE_URL;
+    const prevKey = process.env.SUPABASE_SECRET_KEY;
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SECRET_KEY;
+
+    try {
+        const res = createMockRes();
+        await collegeLogoHandler({ method: 'GET', query: { fallback: 'student' } }, res);
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.headers['Content-Type'], 'image/png');
+        assert.equal(Buffer.isBuffer(res.body) && res.body.length > 1000, true);
+    } finally {
+        if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+        if (prevKey !== undefined) process.env.SUPABASE_SECRET_KEY = prevKey;
     }
 });

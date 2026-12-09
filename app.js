@@ -953,6 +953,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const STREAM_CONFIG_KEY = 'examStreamsConfig'; // <-- Add this definition
     const ROOM_CONFIG_KEY = 'examRoomConfig';
     const COLLEGE_NAME_KEY = 'examCollegeName';
+    const COLLEGE_LOGO_KEY = 'examCollegeLogo';
     const ABSENTEE_LIST_KEY = 'examAbsenteeList';
     const QP_CODE_LIST_KEY = 'examQPCodes';
     const BASE_DATA_KEY = 'examBaseData';
@@ -1121,6 +1122,7 @@ window.migrateFromLocalStorage = migrateFromLocalStorage;
           ROOM_CONFIG_KEY,
           STREAM_CONFIG_KEY,
           COLLEGE_NAME_KEY,
+          COLLEGE_LOGO_KEY,
           ABSENTEE_LIST_KEY,
           QP_CODE_LIST_KEY,
           BASE_DATA_KEY,
@@ -1379,6 +1381,7 @@ window.migrateFromLocalStorage = migrateFromLocalStorage;
         const keysToSync = [
             'examRoomConfig',
             'examCollegeName',
+            'examCollegeLogo',
             'examAbsenteeList',
             'examQPCodes',
             'examBaseData',
@@ -1857,11 +1860,21 @@ window.recalcInvigSlots = async function () {
             const now = Date.now();
             Object.keys(dataObj).forEach(key => {
                 const incoming = dataObj[key];
-                if (!incoming) return;
 
                 // GUARD: If we saved this key locally in the last 10 seconds, ignore stale updates
                 const lastLocalSave = localSyncPriority[key] || 0;
                 if (now - lastLocalSave < 10000) return;
+
+                if (key === COLLEGE_LOGO_KEY) {
+                    if (typeof incoming === 'string' && incoming.trim()) {
+                        localStorage.setItem(key, incoming);
+                    } else if (incoming === '') {
+                        localStorage.removeItem(key);
+                    }
+                    return;
+                }
+
+                if (!incoming) return;
 
                 // --- SMART MERGE LOGIC for Mapping Data (🛡️ AUDIT FIX: Latest Wins) ---
                   if (key === 'examInvigilationSlots' || key === 'examInvigilatorMapping' || key === 'examRoomAllotment' || key === 'examAbsenteeList' || key === 'examScribeAllotment' || key === 'examQPCodes') {
@@ -1912,6 +1925,17 @@ window.recalcInvigSlots = async function () {
                     if (editorRecalcWrapper) editorRecalcWrapper.classList.toggle('hidden', !(isAdminUser || isTeamMember));
 
                     updateHeaderCollegeName();
+                    if (typeof currentCollegeData.examCollegeLogo === 'string') {
+                        const logoSaveTime = localSyncPriority[COLLEGE_LOGO_KEY] || 0;
+                        if (Date.now() - logoSaveTime >= 10000) {
+                            if (currentCollegeData.examCollegeLogo.trim()) {
+                                localStorage.setItem(COLLEGE_LOGO_KEY, currentCollegeData.examCollegeLogo);
+                            } else {
+                                localStorage.removeItem(COLLEGE_LOGO_KEY);
+                            }
+                        }
+                    }
+                    if (typeof updateCollegeLogoUI === 'function') updateCollegeLogoUI();
                     if (typeof updateStudentPortalLink === 'function') updateStudentPortalLink();
                     
                     // --- CROSS-SESSION EVENT DETECTION ---
@@ -1998,6 +2022,7 @@ window.recalcInvigSlots = async function () {
                 if (typeof loadRoomConfig === 'function') loadRoomConfig();
                 if (typeof loadStreamConfig === 'function') loadStreamConfig();
                 if (typeof renderExamNameSettings === 'function') renderExamNameSettings();
+                if (typeof updateCollegeLogoUI === 'function') updateCollegeLogoUI();
                 if (typeof updateStudentPortalLink === 'function') updateStudentPortalLink();
             }
         };
@@ -3082,9 +3107,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
             const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
             const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+            const savedLogo = localStorage.getItem(COLLEGE_LOGO_KEY) || '';
             await setDoc(indexRef, {
                 collegeId: cid, // 🛡️ CRITICAL: Required for Firestore Rules
                 collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                collegeLogo: savedLogo,
                 gateMinutes: currentGateMins,
                 sessions: existingSessions
             });
@@ -3146,10 +3173,13 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         // 1. SETTINGS (Global Config)
             if (targetSection === 'settings') {
                 const data = buildPayload([
-                    'examCollegeName', 'examRoomConfig', 'examStreamsConfig',
+                    'examCollegeName', 'examCollegeLogo', 'examRoomConfig', 'examStreamsConfig',
                     'examSessionNames', 'examRulesConfig', 'examRemunerationConfig',
                     'examAllKnownSessions', 'examMixingStrategy', 'studentPortalGateMinutes'
                 ]);
+                if (localStorage.getItem('examCollegeLogo') === null) {
+                    data.examCollegeLogo = '';
+                }
                 data.lastUpdated = timestamp;
                 
                 if (Object.keys(data).length > 1) { // Only sync if there's data beside timestamp
@@ -10939,6 +10969,191 @@ async function syncToPrintManager() {
         });
     }
 
+    // --- College Logo Upload, Auto-Resize & Multi-Target Sync ---
+    const collegeLogoPreview = document.getElementById('college-logo-preview');
+    const collegeLogoInput = document.getElementById('college-logo-input');
+    const uploadCollegeLogoBtn = document.getElementById('upload-college-logo-btn');
+    const resetCollegeLogoBtn = document.getElementById('reset-college-logo-btn');
+    const collegeLogoStatus = document.getElementById('college-logo-status');
+
+    function updateCollegeLogoUI() {
+        const savedLogo = (localStorage.getItem(COLLEGE_LOGO_KEY) || '').trim();
+        if (collegeLogoPreview) {
+            collegeLogoPreview.src = savedLogo || './CollegeLogo2.png';
+        }
+        if (resetCollegeLogoBtn) {
+            resetCollegeLogoBtn.classList.toggle('hidden', !savedLogo);
+        }
+    }
+    window.updateCollegeLogoUI = updateCollegeLogoUI;
+
+    function computeLogoContainRect(sw, sh, targetSize = 256, padding = 8) {
+        const inner = targetSize - padding * 2;
+        const scale = Math.min(inner / sw, inner / sh);
+        const width = Math.max(1, Math.round(sw * scale));
+        const height = Math.max(1, Math.round(sh * scale));
+        return {
+            x: Math.round((targetSize - width) / 2),
+            y: Math.round((targetSize - height) / 2),
+            width,
+            height,
+            targetSize
+        };
+    }
+
+    function loadImageFromFile(file) {
+        return new Promise((resolve, reject) => {
+            const objUrl = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(objUrl);
+                resolve(img);
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(objUrl);
+                reject(new Error('Could not decode image file. Please select a valid PNG, JPG, WEBP, or SVG logo.'));
+            };
+            img.src = objUrl;
+        });
+    }
+
+    async function processCollegeLogoFile(file) {
+        if (!file || (file.type && !file.type.startsWith('image/'))) {
+            throw new Error('Please choose an image file (PNG, JPG, WEBP, or SVG).');
+        }
+        const img = await loadImageFromFile(file);
+        const srcW = img.naturalWidth || img.width || 256;
+        const srcH = img.naturalHeight || img.height || 256;
+
+        for (const targetSize of [256, 192, 160]) {
+            const rect = computeLogoContainRect(srcW, srcH, targetSize, 8);
+            const canvas = document.createElement('canvas');
+            canvas.width = targetSize;
+            canvas.height = targetSize;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, targetSize, targetSize);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, rect.x, rect.y, rect.width, rect.height);
+            const dataUrl = canvas.toDataURL('image/png');
+            if (dataUrl.length <= 180000 || targetSize === 160) {
+                return dataUrl;
+            }
+        }
+        throw new Error('Processed image could not be encoded.');
+    }
+
+    async function persistCollegeLogoEverywhere(dataUrl) {
+        const cleanVal = (dataUrl || '').trim();
+        localSyncPriority[COLLEGE_LOGO_KEY] = Date.now();
+        if (cleanVal) {
+            localStorage.setItem(COLLEGE_LOGO_KEY, cleanVal);
+        } else {
+            localStorage.removeItem(COLLEGE_LOGO_KEY);
+        }
+
+        try {
+            const cachedIdx = JSON.parse(localStorage.getItem('seating_index_cache') || 'null');
+            if (cachedIdx && cachedIdx.data) {
+                cachedIdx.data.collegeLogo = cleanVal;
+                localStorage.setItem('seating_index_cache', JSON.stringify(cachedIdx));
+            }
+        } catch (_) {}
+
+        updateCollegeLogoUI();
+
+        if (!window.firebase || !currentCollegeId || !navigator.onLine) return;
+
+        const { db, doc, getDoc, setDoc, updateDoc } = window.firebase;
+        const nowIso = new Date().toISOString();
+
+        await updateDoc(doc(db, 'colleges', currentCollegeId), {
+            examCollegeLogo: cleanVal,
+            lastUpdated: nowIso
+        });
+
+        await setDoc(doc(db, 'colleges', currentCollegeId, 'system_data', 'settings'), {
+            examCollegeLogo: cleanVal,
+            lastUpdated: nowIso
+        }, { merge: true });
+
+        try {
+            const indexRef = doc(db, 'public_seating', currentCollegeId);
+            const snap = await getDoc(indexRef);
+            const existing = snap.exists() ? (snap.data() || {}) : {};
+            const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
+            const fallbackGate = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+            await setDoc(indexRef, {
+                collegeId: currentCollegeId,
+                collegeName: localStorage.getItem(COLLEGE_NAME_KEY) || existing.collegeName || 'My College',
+                gateMinutes: existing.gateMinutes !== undefined ? existing.gateMinutes : fallbackGate,
+                sessions: existing.sessions || {},
+                collegeLogo: cleanVal
+            });
+        } catch (pubErr) {
+            console.warn('Public portal logo sync note:', pubErr);
+        }
+    }
+
+    if (uploadCollegeLogoBtn && collegeLogoInput) {
+        uploadCollegeLogoBtn.addEventListener('click', () => {
+            collegeLogoInput.value = '';
+            collegeLogoInput.click();
+        });
+
+        collegeLogoInput.addEventListener('change', async (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+
+            uploadCollegeLogoBtn.disabled = true;
+            if (collegeLogoStatus) {
+                collegeLogoStatus.className = 'text-xs font-semibold text-indigo-700 mt-2 block min-h-[1rem]';
+                collegeLogoStatus.textContent = 'Processing & fitting image to 256×256 PNG...';
+            }
+
+            try {
+                const processedDataUrl = await processCollegeLogoFile(file);
+                if (collegeLogoStatus) collegeLogoStatus.textContent = 'Uploading logo across portals & templates...';
+                await persistCollegeLogoEverywhere(processedDataUrl);
+                if (collegeLogoStatus) {
+                    collegeLogoStatus.className = 'text-xs font-semibold text-green-600 mt-2 block min-h-[1rem]';
+                    collegeLogoStatus.textContent = '✓ College logo updated across Student Portal, Orders & Certificates!';
+                    setTimeout(() => { if (collegeLogoStatus) collegeLogoStatus.textContent = ''; }, 3500);
+                }
+            } catch (err) {
+                console.error('Logo upload failed:', err);
+                if (collegeLogoStatus) {
+                    collegeLogoStatus.className = 'text-xs font-semibold text-red-600 mt-2 block min-h-[1rem]';
+                    collegeLogoStatus.textContent = err?.message || 'Failed to upload college logo.';
+                }
+            } finally {
+                uploadCollegeLogoBtn.disabled = false;
+            }
+        });
+    }
+
+    if (resetCollegeLogoBtn) {
+        resetCollegeLogoBtn.addEventListener('click', async () => {
+            if (typeof UiModal !== 'undefined') {
+                const ok = await UiModal.confirm('Reset College Logo', 'Revert to the default built-in emblem across Student Portal, Orders & Certificates?');
+                if (!ok) return;
+            }
+            resetCollegeLogoBtn.disabled = true;
+            try {
+                await persistCollegeLogoEverywhere('');
+                if (collegeLogoStatus) {
+                    collegeLogoStatus.className = 'text-xs font-semibold text-green-600 mt-2 block min-h-[1rem]';
+                    collegeLogoStatus.textContent = '✓ Default emblem restored.';
+                    setTimeout(() => { if (collegeLogoStatus) collegeLogoStatus.textContent = ''; }, 3000);
+                }
+            } catch (err) {
+                console.error('Reset logo failed:', err);
+            } finally {
+                resetCollegeLogoBtn.disabled = false;
+            }
+        });
+    }
+
 
     // --- (Refactored) Load Room Config into Modal ---
     function loadRoomConfig() {
@@ -10948,6 +11163,7 @@ async function syncToPrintManager() {
             collegeNameInput.value = currentCollegeName;
             collegeNameInput.disabled = true;
         }
+        if (typeof updateCollegeLogoUI === 'function') updateCollegeLogoUI();
 
         // Load Room Config
         let savedConfigJson = localStorage.getItem(ROOM_CONFIG_KEY);
@@ -20162,6 +20378,7 @@ window.handlePythonExtraction = async function (jsonString) {
                 ROOM_CONFIG_KEY,     // Room Settings
                 STREAM_CONFIG_KEY,   // Stream Settings
                 COLLEGE_NAME_KEY,    // College Name
+                COLLEGE_LOGO_KEY,    // College Logo
                 SCRIBE_LIST_KEY,     // Global Scribe List
                 EXAM_RULES_KEY       // <--- ADD THIS LINE (Exam Schedule)
             ];
@@ -20208,6 +20425,7 @@ window.handlePythonExtraction = async function (jsonString) {
                         ROOM_CONFIG_KEY,
                         STREAM_CONFIG_KEY,
                         COLLEGE_NAME_KEY,
+                        COLLEGE_LOGO_KEY,
                         SCRIBE_LIST_KEY,
                         EXAM_RULES_KEY
                     ];
@@ -21792,7 +22010,8 @@ window.loadInitialData = loadInitialData;
                     await setDoc(indexRef, {
                         gateMinutes: val,
                         collegeId: currentCollegeId,
-                        collegeName: localStorage.getItem('examCollegeName') || 'My College'
+                        collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                        collegeLogo: localStorage.getItem(COLLEGE_LOGO_KEY) || ''
                     }, { merge: true });
 
                     // 2. Update college settings so any other admin system syncs this time
@@ -21815,6 +22034,7 @@ window.loadInitialData = loadInitialData;
     // 1. Update when clicking the Settings Tab
     if (navSettings) {
         navSettings.addEventListener('click', () => {
+            if (typeof updateCollegeLogoUI === 'function') updateCollegeLogoUI();
             updateStudentPortalLink();       // Keep the existing link update
             renderExamNameSettings();        // Add your new Exam List render
         });
@@ -27952,7 +28172,7 @@ if (displayLoc) {
 
                 // 1. Sync settings
                 const settingsKeys = [
-                    'examCollegeName', 'examRoomConfig', 'examStreamsConfig',
+                    'examCollegeName', 'examCollegeLogo', 'examRoomConfig', 'examStreamsConfig',
                     'examSessionNames', 'examRulesConfig', 'examRemunerationConfig',
                     'examAllKnownSessions', 'examMixingStrategy', 'studentPortalGateMinutes'
                 ];
@@ -30331,6 +30551,7 @@ window.executeBulkDelete = async function() {
             await setDoc(indexRef, {
                 collegeId: currentCollegeId,
                 collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                collegeLogo: localStorage.getItem(COLLEGE_LOGO_KEY) || '',
                 gateMinutes: currentGateMins,
                 sessions: newPublicSessions
             });
