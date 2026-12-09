@@ -2586,9 +2586,12 @@ window.openDayDetail = function (dateStr, email) {
         bothUnavail
     });
 
+    const hasSlots = sessions.length > 0;
+
     window._pendingGeneralUnavState = {
         dateStr,
         email,
+        hasSlots,
         hasScheduledFN,
         hasScheduledAN,
         fnBtn,
@@ -2596,6 +2599,12 @@ window.openDayDetail = function (dateStr, email) {
         wholeBtn: { class: wholeClass, text: wholeText, disabled: wholeDisabled },
         ...genOpts
     };
+
+    if (!hasSlots) {
+        window.closeModal('day-detail-modal');
+        window.openGeneralUnavailModal();
+        return;
+    }
 
     if (generalUnavBtn) {
         generalUnavBtn.classList.remove('hidden');
@@ -2619,13 +2628,17 @@ window.openGeneralUnavailModal = function () {
 
     const subtitleEl = document.getElementById('general-unavail-subtitle');
     const bodyEl = document.getElementById('general-unavail-body');
+    const closeBtn = document.getElementById('general-unavail-close-btn');
     if (!bodyEl) return;
 
     if (subtitleEl) {
         subtitleEl.textContent = `${state.dateStr} • OD / DL / Leave`;
     }
+    if (closeBtn) {
+        closeBtn.textContent = state.hasSlots ? 'Back' : 'Close';
+    }
 
-    let helperText = 'Mark advance unavailability for a session or the whole day.';
+    let helperText = 'No exam slots are scheduled on this date. Mark FN, AN, or Whole Day leave below:';
     if (state.hasScheduledFN && !state.hasScheduledAN) {
         helperText = 'Forenoon (FN) is managed directly in the slot card. Mark leave for Afternoon (AN) or Whole Day below:';
     } else if (state.hasScheduledAN && !state.hasScheduledFN) {

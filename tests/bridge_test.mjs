@@ -685,4 +685,5 @@ test('getGeneralUnavailabilityOptions hides redundant scheduled sessions and hig
     assert.match(invigHtml, /id="day-detail-general-unav-btn"/);
     assert.match(invigSrc, /\bopenGeneralUnavailModal\b/);
     assert.match(invigSrc, /\bgetGeneralUnavailabilityOptions\b/);
+    assert.match(invigSrc, /if\s*\(\s*!hasSlots\s*\)\s*\{[^}]*openGeneralUnavailModal\(\)/s);
 });
