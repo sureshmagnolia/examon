@@ -33,7 +33,7 @@
     import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "./supabase-bridge.js";
     import {
         initializeFirestore, getFirestore, doc, getDoc, setDoc, deleteDoc,
-        collection, query, where, getDocs, orderBy,
+        collection, query, where, getDocs, orderBy, documentId, selectFields,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
         onSnapshot, writeBatch, persistentLocalCache, persistentMultipleTabManager, serverTimestamp
     } from "./supabase-bridge.js";
@@ -51,7 +51,7 @@
     window.firebase = {
         auth, db, storage, provider, signInWithPopup, signOut, onAuthStateChanged,
         doc, getDoc, setDoc, deleteDoc,
-        collection, query, where, getDocs, orderBy,
+        collection, query, where, getDocs, orderBy, documentId, selectFields,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
         onSnapshot, writeBatch, serverTimestamp,
         ref, uploadString, getDownloadURL, deleteObject, listAll

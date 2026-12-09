@@ -480,13 +480,13 @@ create policy "public_print_queue_all" on public.public_print_queue
     using (public.is_college_admin(coalesce(college_id, doc_id)))
     with check (public.is_college_admin(coalesce(college_id, doc_id)));
 
--- 4. SUPABASE REALTIME PUBLICATION
+-- 4. SUPABASE REALTIME PUBLICATION (Use DEFAULT replica identity to avoid sending duplicate old JSONB blobs)
 -- ----------------------------------------------------------------------------
-alter table public.colleges replica identity full;
-alter table public.college_system_data replica identity full;
-alter table public.exam_sessions replica identity full;
-alter table public.slots_daily replica identity full;
-alter table public.live_presence replica identity full;
+alter table public.colleges replica identity default;
+alter table public.college_system_data replica identity default;
+alter table public.exam_sessions replica identity default;
+alter table public.slots_daily replica identity default;
+alter table public.live_presence replica identity default;
 
 do $$
 declare

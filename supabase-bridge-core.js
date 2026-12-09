@@ -351,6 +351,18 @@ function compareValues(a, b, direction = 'asc') {
     return direction === 'desc' ? -cmp : cmp;
 }
 
+export function getRecordFieldValue(record, field) {
+    if (field === '__name__') return record?.id;
+    return getNestedValue(record?.data, field);
+}
+
+export function evaluateRecordWhere(record, field, op, targetValue) {
+    if (field === '__name__') {
+        return evaluateWhere({ __name__: record?.id }, '__name__', op, targetValue);
+    }
+    return evaluateWhere(record?.data, field, op, targetValue);
+}
+
 /**
  * Evaluates Firestore query constraints (where, orderBy, startAfter, endBefore, limit, limitToLast)
  * on an array of { id, data } records.
@@ -367,7 +379,7 @@ export function applyQueryConstraints(records, constraints = []) {
 
     if (wheres.length > 0) {
         list = list.filter((rec) =>
-            wheres.every((w) => evaluateWhere(rec.data, w.field, w.op, w.value))
+            wheres.every((w) => evaluateRecordWhere(rec, w.field, w.op, w.value))
         );
     }
 
@@ -375,8 +387,8 @@ export function applyQueryConstraints(records, constraints = []) {
         list.sort((ra, rb) => {
             for (const o of orders) {
                 const cmp = compareValues(
-                    getNestedValue(ra.data, o.field),
-                    getNestedValue(rb.data, o.field),
+                    getRecordFieldValue(ra, o.field),
+                    getRecordFieldValue(rb, o.field),
                     o.direction
                 );
                 if (cmp !== 0) return cmp;
@@ -394,8 +406,8 @@ export function applyQueryConstraints(records, constraints = []) {
             } else if (orders.length > 0) {
                 const cData = typeof cursor.data === 'function' ? cursor.data() : cursor.data;
                 const primary = orders[0];
-                const cursorVal = getNestedValue(cData, primary.field);
-                list = list.filter((r) => compareValues(getNestedValue(r.data, primary.field), cursorVal, primary.direction) > 0);
+                const cursorVal = primary.field === '__name__' ? cursor.id : getNestedValue(cData, primary.field);
+                list = list.filter((r) => compareValues(getRecordFieldValue(r, primary.field), cursorVal, primary.direction) > 0);
             }
         }
     }
@@ -409,8 +421,8 @@ export function applyQueryConstraints(records, constraints = []) {
             } else if (orders.length > 0) {
                 const cData = typeof cursor.data === 'function' ? cursor.data() : cursor.data;
                 const primary = orders[0];
-                const cursorVal = getNestedValue(cData, primary.field);
-                list = list.filter((r) => compareValues(getNestedValue(r.data, primary.field), cursorVal, primary.direction) < 0);
+                const cursorVal = primary.field === '__name__' ? cursor.id : getNestedValue(cData, primary.field);
+                list = list.filter((r) => compareValues(getRecordFieldValue(r, primary.field), cursorVal, primary.direction) < 0);
             }
         }
     }
@@ -422,6 +434,38 @@ export function applyQueryConstraints(records, constraints = []) {
     }
 
     return list;
+}
+
+/**
+ * Builds a PostgREST column + JSONB sub-field select expression so callers
+ * can query lightweight metadata without downloading multi-MB blobs.
+ */
+export function buildJsonbSelectClause(pkCol, fields = []) {
+    const cleanFields = Array.from(new Set(
+        (fields || []).map((f) => String(f || '').trim()).filter((f) => /^[a-zA-Z0-9_]+$/.test(f))
+    ));
+    if (cleanFields.length === 0) return `${pkCol}, data`;
+    return [pkCol, ...cleanFields.map((f) => `${f}:data->${f}`)].join(', ');
+}
+
+/**
+ * Reconstructs `{ id, data }` from a projected PostgREST JSONB row.
+ */
+export function reconstructRowFromSelect(row, pkCol, fields = []) {
+    if (!row || typeof row !== 'object') return { id: undefined, data: {} };
+    const cleanFields = Array.from(new Set(
+        (fields || []).map((f) => String(f || '').trim()).filter((f) => /^[a-zA-Z0-9_]+$/.test(f))
+    ));
+    if (cleanFields.length === 0) {
+        return { id: row[pkCol], data: row.data || {} };
+    }
+    const outData = {};
+    for (const f of cleanFields) {
+        if (row[f] !== undefined && row[f] !== null) {
+            outData[f] = row[f];
+        }
+    }
+    return { id: row[pkCol], data: outData };
 }
 
 export function normalizeStoragePath(rawPath) {

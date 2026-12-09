@@ -16,6 +16,8 @@ import {
     applyQueryConstraints,
     normalizeStoragePath,
     buildRowPayload,
+    buildJsonbSelectClause,
+    reconstructRowFromSelect,
     createAuthStorageAdapter,
     applyDocRealtimePayload,
     applyCollectionRealtimePayloads
@@ -342,6 +344,14 @@ export function endBefore(cursor) {
     return { type: 'endBefore', cursor };
 }
 
+export function documentId() {
+    return '__name__';
+}
+
+export function selectFields(...fields) {
+    return { type: 'selectFields', fields: fields.flat().filter(Boolean) };
+}
+
 export function query(colOrQuery, ...constraints) {
     const baseInfo = colOrQuery._kind === 'query' ? colOrQuery._info : colOrQuery._info;
     const prevConstraints = colOrQuery._kind === 'query' ? colOrQuery._constraints : [];
@@ -512,9 +522,27 @@ export function writeBatch() {
 
 async function fetchCollectionRows(info, constraints = []) {
     const sb = getSupabase();
-    let q = sb.from(info.table).select(`${info.pkCol}, data`);
+    const selectC = constraints.find((c) => c && c.type === 'selectFields');
+    const projectedFields = Array.isArray(selectC?.fields) ? selectC.fields : [];
+    const selectClause = projectedFields.length > 0
+        ? buildJsonbSelectClause(info.pkCol, projectedFields)
+        : `${info.pkCol}, data`;
+
+    let q = sb.from(info.table).select(selectClause);
     if (info.collegeId && info.table !== 'colleges') {
         q = q.eq('college_id', info.collegeId);
+    }
+
+    // SQL-level primary key pushdown (e.g. slots_daily shard_id ranges)
+    for (const c of constraints) {
+        if (c && c.type === 'where' && c.field === '__name__') {
+            if (c.op === '==') q = q.eq(info.pkCol, c.value);
+            else if (c.op === '>=') q = q.gte(info.pkCol, c.value);
+            else if (c.op === '>') q = q.gt(info.pkCol, c.value);
+            else if (c.op === '<=') q = q.lte(info.pkCol, c.value);
+            else if (c.op === '<') q = q.lt(info.pkCol, c.value);
+            else if (c.op === 'in' && Array.isArray(c.value)) q = q.in(info.pkCol, c.value);
+        }
     }
 
     // SQL-level pushdown optimizations for indexed columns
@@ -566,10 +594,7 @@ async function fetchCollectionRows(info, constraints = []) {
     const { data, error } = await q;
     if (error) throw error;
 
-    const rawRows = (data || []).map((r) => ({
-        id: r[info.pkCol],
-        data: r.data || {}
-    }));
+    const rawRows = (data || []).map((r) => reconstructRowFromSelect(r, info.pkCol, projectedFields));
     return applyQueryConstraints(rawRows, constraints);
 }
 

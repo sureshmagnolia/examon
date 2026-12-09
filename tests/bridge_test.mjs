@@ -25,7 +25,9 @@ import {
     applyDocRealtimePayload,
     applyCollectionRealtimePayloads,
     getGeneralUnavailabilityOptions,
-    resolveDayClickTarget
+    resolveDayClickTarget,
+    buildJsonbSelectClause,
+    reconstructRowFromSelect
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -723,4 +725,50 @@ test('resolveDayClickTarget routes empty days to general unavailability, multi-s
             targetKey: '10.12.2026 | 01:30 PM'
         }
     );
+});
+
+test('applyQueryConstraints supports __name__ primary-key range filtering & ordering for slots_daily windows', () => {
+    const records = [
+        { id: '2025-11-10', data: { val: 1 } },
+        { id: '2026-06-01', data: { val: 2 } },
+        { id: '2026-12-01', data: { val: 3 } },
+        { id: '2026-12-09', data: { val: 4 } }
+    ];
+
+    const completedAy = applyQueryConstraints(records, [
+        { type: 'where', field: '__name__', op: '>=', value: '2026-06-01' },
+        { type: 'where', field: '__name__', op: '<', value: '2026-12-02' },
+        { type: 'orderBy', field: '__name__', direction: 'asc' }
+    ]);
+    assert.deepEqual(completedAy.map(r => r.id), ['2026-06-01', '2026-12-01']);
+
+    const hotWindow = applyQueryConstraints(records, [
+        { type: 'where', field: '__name__', op: '>=', value: '2026-12-02' }
+    ]);
+    assert.deepEqual(hotWindow.map(r => r.id), ['2026-12-09']);
+});
+
+test('buildJsonbSelectClause & reconstructRowFromSelect project lightweight session metadata', () => {
+    const clause = buildJsonbSelectClause('session_id', ['date', 'time', 'meta', 'invalid;sql']);
+    assert.equal(clause, 'session_id, date:data->date, time:data->time, meta:data->meta');
+
+    const reconstructed = reconstructRowFromSelect(
+        {
+            session_id: '09.12.2026 | 09:30 AM',
+            date: '09.12.2026',
+            time: '09:30 AM',
+            meta: { studentCount: 320, examTimestamp: 1765238400000 },
+            sessionHash: null
+        },
+        'session_id',
+        ['date', 'time', 'meta', 'sessionHash']
+    );
+    assert.deepEqual(reconstructed, {
+        id: '09.12.2026 | 09:30 AM',
+        data: {
+            date: '09.12.2026',
+            time: '09:30 AM',
+            meta: { studentCount: 320, examTimestamp: 1765238400000 }
+        }
+    });
 });

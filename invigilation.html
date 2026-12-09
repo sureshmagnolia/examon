@@ -11,14 +11,14 @@
     <script src="ui-modal.js"></script>
     <script type="module">
         import { initializeApp, getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
-            initializeFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, onSnapshot, writeBatch
+            initializeFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, documentId, selectFields, onSnapshot, writeBatch
         } from "./supabase-bridge.js";
 
         const app = initializeApp();
         window.firebase = {
             auth: getAuth(app), db: initializeFirestore(app, { experimentalAutoDetectLongPolling: true }), provider: new GoogleAuthProvider(),
             signInWithPopup, signOut, onAuthStateChanged,
-            doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, onSnapshot, writeBatch, deleteField
+            doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, collection, query, where, getDocs, documentId, selectFields, onSnapshot, writeBatch, deleteField
         };
 
     </script>
