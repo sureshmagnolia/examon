@@ -920,6 +920,9 @@ async function finalizeAppLoad() {
         console.warn("finalizeAppLoad warning:", err);
     }
     dismissLoader();
+    if (typeof window._onAfterAppFinalizedSyncCheck === 'function') {
+        try { window._onAfterAppFinalizedSyncCheck(); } catch (_) {}
+    }
 }
 window.finalizeAppLoad = finalizeAppLoad;
 
@@ -1008,7 +1011,7 @@ function openExamDB() {
 }
 
 
-function saveExamDataIDB(dataArray, skipCloudSync = false) {
+function saveExamDataIDB(dataArray, skipCloudSync = false, skipFirebaseSync = false) {
     return new Promise((resolve, reject) => {
         openExamDB().then(db => {
             const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -1017,7 +1020,7 @@ function saveExamDataIDB(dataArray, skipCloudSync = false) {
                 tx.oncomplete = () => {
                   db.close();
                   // --- Auto-sync to Cloud (if online user) ---
-                  if (!skipCloudSync && typeof syncDataToCloud === 'function') {
+                  if (!skipCloudSync && !skipFirebaseSync && typeof syncDataToCloud === 'function') {
                       syncDataToCloud('baseData');
                   }
                   // --- Google Drive Auto-Sync ---
@@ -1245,10 +1248,17 @@ window.migrateFromLocalStorage = migrateFromLocalStorage;
     // [NEW] Network Connectivity Listeners
     window.addEventListener('online', () => {
         updateSyncStatus("Back Online", "success");
-        // If we are logged in and have a college ID, reconnect the live sync; otherwise retry college lookup
+        // If Cloud user has pending failed syncs, push local changes UP first via top-bar animation
         if (currentUser && currentCollegeId) {
-            console.log("🌐 Network restored. Re-initializing cloud sync...");
-            syncDataFromCloud(currentCollegeId);
+            if (typeof hasPendingCloudSyncs === 'function' && hasPendingCloudSyncs()) {
+                console.log("🌐 Network restored. Auto-retrying pending cloud syncs via top bar...");
+                scheduleAutoRetryPendingCloudSync(800, {
+                    afterFlush: () => syncDataFromCloud(currentCollegeId)
+                });
+            } else {
+                console.log("🌐 Network restored. Re-initializing cloud sync...");
+                syncDataFromCloud(currentCollegeId);
+            }
         } else if (currentUser && !currentCollegeId) {
             console.log("🌐 Network restored. Retrying college workspace lookup...");
             findMyCollege(currentUser);
@@ -1257,9 +1267,12 @@ window.migrateFromLocalStorage = migrateFromLocalStorage;
 
      window.addEventListener('offline', () => {
         updateSyncStatus("No Connection", "error");
+        if (typeof renderCloudSyncTopBanner === 'function' && typeof hasPendingCloudSyncs === 'function' && (cloudSyncState.failedOnce || hasPendingCloudSyncs())) {
+            renderCloudSyncTopBanner();
+        }
         
-        // NEW: Alert Logged-In Users regarding Cache Limitations
-        if (window.currentCollegeId) {
+        // Suppress overlapping generic alert when active tracked sync already raises the specific sync failure popup
+        if (window.currentCollegeId && !(typeof cloudSyncState !== 'undefined' && cloudSyncState.activeTrackedDepth > 0)) {
             UiModal.alert("⚠️ Connectivity Lost. ExamFlow is in Offline Mode.\n\nOnly the recent/upcoming sessions saved in your local cache are available. Historical data cannot be accessed until the internet is restored.");
         }
     });
@@ -1330,6 +1343,7 @@ window.migrateFromLocalStorage = migrateFromLocalStorage;
                 findMyCollege(user);
             } else {
                 currentUser = null;
+                if (typeof resetCloudSyncUIOnLogout === 'function') resetCloudSyncUIOnLogout();
                 localStorage.setItem('isAdminUser', 'false'); // 🛡️ Stop Drive Sync on Logout
                 loginBtn.classList.remove('hidden');
                 logoutBtn.classList.add('hidden');
@@ -1779,11 +1793,20 @@ window.recalcInvigSlots = async function () {
     });
 
     try {
-        // 🛡️ CRITICAL: Force fetch latest slots from cloud BEFORE recalculating
-        // to prevent erasing existing teacher willingness data if local memory is empty.
+        // 🛡️ CRITICAL: Fetch latest daily slot shards from Cloud BEFORE recalculating
+        // so existing volunteering, attendance, and unavailability data are never overwritten.
+        if (isFirebaseCloudUser() && typeof window.fetchSlotsData === 'function') {
+            if (!navigator.onLine) {
+                await UiModal.alert('⚠️ Offline: Cannot recalculate invigilation slots safely without fetching latest Cloud duties & attendance first.');
+                return;
+            }
+            const fetchedSlots = await window.fetchSlotsData();
+            if (!fetchedSlots) {
+                await UiModal.alert('⚠️ Cloud Fetch Failed: Could not retrieve latest daily slot shards from Cloud. Aborted to protect existing Faculty Attendance & Volunteering.');
+                return;
+            }
+        }
 
-        // 🛡️ V2 ARCHITECTURE SHIELD: 
-        // app.js doesn't natively fetch daily shards. If local memory is empty, abort to prevent a wipe.
         const currentSlots = JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}');
         if (Object.keys(currentSlots).length === 0) {
             await UiModal.alert('⚠️ SAFETY ABORT: Your local slot cache is empty. \n\nPlease open the "Staff & Invigilation" tab briefly to allow the system to fully sync the cloud database shards before recalculating slots.');
@@ -1794,7 +1817,7 @@ window.recalcInvigSlots = async function () {
 
         if (changed) {
             if (typeof syncDataToCloud === 'function') {
-                // FIX: Recalculation should be authoritative for all slots
+                // Authoritative requirement recalc with full People Preservation merge into slots_daily
                 await syncDataToCloud('slots', "FORCE_OVERWRITE"); 
             }
             await UiModal.alert('✅ Invigilation slots recalculated and pushed to the Invigilation Portal.\n\nScribe students are now correctly counted in slot requirements.');
@@ -1820,6 +1843,9 @@ window.recalcInvigSlots = async function () {
 
    // 5. CLOUD DOWNLOAD FUNCTION (Hybrid V2/V1 Support)
     function syncDataFromCloud(collegeId) {
+        if (typeof hydratePendingCloudSyncState === 'function') {
+            hydratePendingCloudSyncState(collegeId);
+        }
         if (!navigator.onLine) {
             console.log("⚠️ Offline Mode. Loading local data.");
             updateSyncStatus("Offline Mode", "error");
@@ -1864,6 +1890,20 @@ window.recalcInvigSlots = async function () {
                 // GUARD: If we saved this key locally in the last 10 seconds, ignore stale updates
                 const lastLocalSave = localSyncPriority[key] || 0;
                 if (now - lastLocalSave < 10000) return;
+
+                // 🛡️ PENDING UPLOAD GUARD: Never overwrite local keys queued for failed cloud sync retry
+                const pendingSectionByKey = {
+                    examCollegeName: 'settings', examCollegeLogo: 'settings', examRoomConfig: 'settings', examStreamsConfig: 'settings',
+                    examSessionNames: 'settings', examRulesConfig: 'settings', examRemunerationConfig: 'settings',
+                    examMixingStrategy: 'settings', studentPortalGateMinutes: 'settings',
+                    examStaffData: 'staff',
+                    examScribeList: 'allocation'
+                };
+                if (typeof hasPendingCloudSectionSync === 'function') {
+                    if (key === 'examAllKnownSessions' && (hasPendingCloudSectionSync('ops') || hasPendingCloudSectionSync('settings'))) return;
+                    const mappedSec = pendingSectionByKey[key];
+                    if (mappedSec && hasPendingCloudSectionSync(mappedSec)) return;
+                }
 
                 if (key === COLLEGE_LOGO_KEY) {
                     if (typeof incoming === 'string' && incoming.trim()) {
@@ -1978,6 +2018,10 @@ window.recalcInvigSlots = async function () {
                     if (currentCollegeData.lastUploadEvent && currentCollegeData.lastUploadEvent > localUploadEvent) {
                         if (typeof UiModal !== 'undefined') {
                             setTimeout(async () => {
+                                const latestLocalUpload = localStorage.getItem('lastUploadEvent') || "";
+                                if (!window._isAppFinalized || !(currentCollegeData.lastUploadEvent > latestLocalUpload)) {
+                                    return; // Startup fetch already downloaded this upload
+                                }
                                 const doReplace = await UiModal.confirm(
                                     "📡 New Master Data Detected",
                                     "New Master Data was uploaded from another session. The data in the cloud is new.\n\nClick [OK] to REPLACE your local data with the new cloud data.\nClick [Cancel] to simply MERGE it with your existing local data."
@@ -2116,6 +2160,61 @@ window.recalcInvigSlots = async function () {
             if (snap.exists()) syncLocal(snap.data());
         };
 
+        // 🛡️ V3 SESSION OPS FETCHER: Fetches fresh absentees/QP/allotment/mapping for a single active session (1 read)
+        window.fetchSessionOpsForSession = async (sessionKey) => {
+            if (!sessionKey || sessionKey === 'all' || !window.firebase || !navigator.onLine) return;
+            const cid = collegeId || getActiveCollegeId();
+            if (!cid) return;
+            if (typeof hasPendingCloudSessionSync === 'function' && hasPendingCloudSessionSync(sessionKey)) return;
+            if (sessionKey === currentSessionKey && (hasUnsavedAllotment || hasUnsavedScribes)) return;
+
+            try {
+                const { getDoc, doc } = window.firebase;
+                const sessionId = generateSessionId(sessionKey);
+                const snap = await getDoc(doc(db, 'colleges', cid, 'sessions', sessionId));
+                if (!snap.exists()) return;
+                const s = snap.data() || {};
+
+                if (s.qpCodes) {
+                    const m = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
+                    m[sessionKey] = s.qpCodes;
+                    localStorage.setItem('examQPCodes', JSON.stringify(m));
+                    if (typeof qpCodeMap !== 'undefined') qpCodeMap[sessionKey] = s.qpCodes;
+                }
+                if (s.absentees) {
+                    const m = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
+                    m[sessionKey] = s.absentees;
+                    localStorage.setItem('examAbsenteeList', JSON.stringify(m));
+                }
+                if (s.scribeAllotment) {
+                    const m = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                    m[sessionKey] = s.scribeAllotment;
+                    localStorage.setItem('examScribeAllotment', JSON.stringify(m));
+                }
+                if (s.invigilatorMapping) {
+                    const m = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
+                    m[sessionKey] = s.invigilatorMapping;
+                    localStorage.setItem('examInvigilatorMapping', JSON.stringify(m));
+                }
+                if (s.roomAllotment) {
+                    const m = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                    m[sessionKey] = s.roomAllotment;
+                    safeSetItem('examRoomAllotment', JSON.stringify(m));
+                    if (typeof window.saveRoomAllotmentIDB === 'function') {
+                        await window.saveRoomAllotmentIDB(sessionKey, s.roomAllotment).catch(() => {});
+                    }
+                    if (typeof initTwoTierStorageShield === 'function') {
+                        await initTwoTierStorageShield();
+                    }
+                }
+                if (typeof sessionSelect !== 'undefined' && sessionSelect && sessionSelect.value === sessionKey && typeof populateCourseDropdown === 'function') {
+                    populateCourseDropdown(sessionKey);
+                }
+            } catch (err) {
+                console.warn('fetchSessionOpsForSession warning:', err);
+            }
+        };
+
           // 4. ALLOCATION (Scribes/Rooms) - On-Demand Fetcher
           window.fetchAllocationData = async () => {
               const { getDoc, doc } = window.firebase;
@@ -2132,7 +2231,7 @@ window.recalcInvigSlots = async function () {
 
 // 🛡️ [AUDIT FIX] Configuration and assignments are fully awaited in preflight before UI load
         // 7. FETCH HEAVY DATA (HYBRID V2/V1 STRATEGY)
-                const fetchHeavyData = async () => {
+                const fetchHeavyData = async (options = {}) => {
             console.log("☁️ Fetching Data (Hybrid Mode)...");
 
             // --- 🏠 SCR5 PATTERN: LOAD LOCAL DATA IMMEDIATELY ---
@@ -2174,45 +2273,38 @@ window.recalcInvigSlots = async function () {
                 updateSyncStatus("Synced (Instant)", "success");
                 updateLoaderProgress(72, "Student records verified. Syncing exam sessions...");
             } else {
-                const controller = new AbortController();
-                const fetchTimer = setTimeout(() => controller.abort(), 15000);
-                try {
-                    const { storage, ref, getDownloadURL } = window.firebase;
-                    updateSyncStatus("Checking Firebase Storage...", "neutral");
-                    updateLoaderProgress(65, "Downloading student database from cloud storage...");
-                    const storageRef = ref(storage, `colleges/${collegeId}/data/examBaseData.json`);
-
-                    const url = await withTimeout(getDownloadURL(storageRef), 10000, "Storage URL lookup timed out");
-                    const response = await fetch(url, { signal: controller.signal });
-                    const students = await response.json();
-                    
-                    if (students && students.length > 0) {
-                        allStudentData = students;
-                        await saveExamDataIDB(students, true);
-                        
-                        const newHash = await calculateDataHash(students);
-                        localStorage.setItem('localBaseDataHash', newHash);
-                        if (cloudLastUpload) localStorage.setItem('lastUploadEvent', cloudLastUpload);
-                        
-                        updateSyncStatus("Synced (Storage)", "success");
+                const doMasterDownload = async (reportStep = null) => {
+                    const dlRes = await downloadMasterBaseDataFromCloud(collegeId, { reportStep, cloudLastUpload });
+                    if (dlRes && dlRes.count > 0) {
                         updateLoaderProgress(72, "Student database saved. Syncing exam sessions...");
-                        
-                        // Rebuild Metadata Registry for Dropdowns (Normalize to Dots)
-                        const sessions = new Set(students.map(s => {
-                            const d = (s.Date || "").trim().replace(/[-/]/g, '.');
-                            return `${d} | ${s.Time}`;
-                        }));
-                        localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
                     }
-                } catch (e) {
-                    if (e.name === 'AbortError' || e.code === 'timeout') {
-                        console.warn("⚠️ Storage download timed out (low connectivity). Falling back to local IndexedDB.");
-                        updateSyncStatus("Offline / Cached Mode", "neutral");
-                    } else {
-                        console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
+                    return dlRes;
+                };
+
+                if (window._isAppFinalized && isFirebaseCloudUser()) {
+                    await runTrackedCloudSync({
+                        title: 'Downloading Latest Student Database...',
+                        detail: 'Newer student records were detected on Cloud. Downloading update...',
+                        direction: 'download',
+                        downloadBaseData: true
+                    }, doMasterDownload);
+                } else {
+                    try {
+                        updateLoaderProgress(65, "Downloading student database from cloud storage...");
+                        await doMasterDownload((msg) => updateLoaderProgress(68, msg));
+                    } catch (e) {
+                        if (isFirebaseCloudUser()) {
+                            console.warn("⚠️ Storage download interrupted/failed during startup:", e);
+                            recordPendingCloudSync({
+                                downloadBaseData: true,
+                                errorReason: formatCloudSyncErrorReason(e)
+                            });
+                            cloudSyncState.failedOnce = true;
+                            updateSyncStatus("Offline / Cached Mode", "error");
+                        } else {
+                            console.warn("⚠️ Storage empty or fetch error, proceeding to Cloud Listener...", e);
+                        }
                     }
-                } finally {
-                    clearTimeout(fetchTimer);
                 }
             }
 
@@ -2240,13 +2332,13 @@ window.recalcInvigSlots = async function () {
                 }
 
                 // --- 📡 COST SAVER: Modular Session Fetch (One-Time Execution) ---
-                    // 🛡️ [CACHE SHIELD]: If a restore just happened, force fetch from SERVER to bypass stale local cache.
-                    const isRestoring = localStorage.getItem('pendingDriveRestoreSync') === 'true';
-                    const fetchOptions = isRestoring ? { source: 'server' } : {};
-                    
-                    if (isRestoring) console.log("🛡️ [Cache Shield]: Bypassing Firestore Cache for integrity...");
+                    const fetchOptions = {};
                     updateLoaderProgress(78, "Syncing modular session allotments & rooms...");
-                    const sessionSnap = await getDocs(sessionsRef, fetchOptions);
+                    const sessionSnap = await cloudOpWithNetworkGuard(
+                        getDocs(sessionsRef, fetchOptions),
+                        'checking Cloud sessions list',
+                        20000
+                    );
 
                     let cloudMetaFound = false;
                     
@@ -2263,7 +2355,7 @@ window.recalcInvigSlots = async function () {
                         updateLoaderProgress(85, `Processing ${sessionSnap.size} active sessions...`);
                         
                         const { getDoc, deleteDoc, doc } = window.firebase;
-                        let missingStudentsPromises = [];
+                        const sessionsNeedingFetch = [];
                         const localDB = await loadExamDataIDB() || [];
                         const localSessionHashes = JSON.parse(localStorage.getItem('examLocalSessionHashes') || '{}');
                         const localTombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
@@ -2287,28 +2379,27 @@ window.recalcInvigSlots = async function () {
                             // 🛡️ [V3 SMART SHIELD]: Do NOT overwrite local data if we have unsaved manual changes.
                             // This prevents "Ghosting" where cloud (empty/old) wipes out manual (new) work.
                             
-                            const isAllotmentDirty = (sessionKey === currentSessionKey && hasUnsavedAllotment);
-                            const isScribeDirty = (sessionKey === currentSessionKey && hasUnsavedScribes);
+                            const isPendingSession = (typeof hasPendingCloudSessionSync === 'function' && hasPendingCloudSessionSync(sessionKey));
+                            const isAllotmentDirty = (sessionKey === currentSessionKey && hasUnsavedAllotment) || isPendingSession;
+                            const isScribeDirty = (sessionKey === currentSessionKey && hasUnsavedScribes) || isPendingSession;
 
                             if (s.roomAllotment && !isAllotmentDirty) {
                                 allAllotments[sessionKey] = s.roomAllotment;
                             }
-                            if (s.qpCodes) allQPCodes[sessionKey] = s.qpCodes;
-                            if (s.absentees) allAbsentees[sessionKey] = s.absentees;
+                            if (s.qpCodes && !isPendingSession) allQPCodes[sessionKey] = s.qpCodes;
+                            if (s.absentees && !isPendingSession) allAbsentees[sessionKey] = s.absentees;
                             
                             if (s.scribeAllotment && !isScribeDirty) {
                                 allScribeAllotments[sessionKey] = s.scribeAllotment;
                             }
                             
                             // Prevent invigilators from disappearing if they are actively being edited
-                            // We don't have a specific global hasUnsavedInvigilators, but using isAllotmentDirty is a safe proxy 
-                            // because invigilators are tied to the room allotment panel.
                             if (s.invigilatorMapping && !isAllotmentDirty) {
                                 allInvigMapping[sessionKey] = s.invigilatorMapping;
                             }
                             
-                            // 2. Auto-fetch Heavy Students (Tier 2 Session Hash Check)
-                            if (s.meta && s.meta.studentCount > 0) {
+                            // 2. Identify Sessions With Newer Data on Cloud (Tier 2 Session Hash Check)
+                            if (s.meta && s.meta.studentCount > 0 && !isPendingSession) {
                                 const localCount = localDB.filter(stu => stu.Date === s.date && stu.Time === s.time).length;
                                 const cloudSHash = (s.meta && s.meta.sessionHash) || s.sessionHash;
                                 const localSHash = localSessionHashes[sessionKey];
@@ -2318,18 +2409,12 @@ window.recalcInvigSlots = async function () {
                                     : (localCount !== s.meta.studentCount);
 
                                 if (needsFetch) {
-                                    console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" updated in cloud (${cloudSHash || 'count diff'}). Fetching fresh records...`);
-                                    const fetchPromise = readSessionStudentsDoc(db, currentCollegeId, docSnap.id)
-                                        .then(fetchedStudents => {
-                                            if (fetchedStudents.length > 0) {
-                                                allStudents.push(...fetchedStudents);
-                                                if (cloudSHash) {
-                                                    localSessionHashes[sessionKey] = cloudSHash;
-                                                }
-                                            }
-                                        })
-                                        .catch(err => console.warn(`⚠️ Session student fetch failed for "${sessionKey}":`, err));
-                                    missingStudentsPromises.push(fetchPromise);
+                                    console.log(`📡 [Tier 2 Fetch]: Session "${sessionKey}" has latest data on Cloud (${cloudSHash || 'count diff'}). Queuing download...`);
+                                    sessionsNeedingFetch.push({
+                                        sessionKey,
+                                        docId: docSnap.id,
+                                        cloudSHash: cloudSHash || null
+                                    });
                                 } else {
                                     if (cloudSHash && !localSHash) {
                                         localSessionHashes[sessionKey] = cloudSHash;
@@ -2343,7 +2428,7 @@ window.recalcInvigSlots = async function () {
 
                         const allKnownKeys = Array.from(sessionSnap.docs.map(d => {
                             const sd = d.data(); return `${sd.date} | ${sd.time}`;
-                        }));
+                        })).filter(sk => !localTombstones[sk]);
                         localStorage.setItem('examAllKnownSessions', JSON.stringify(allKnownKeys));
 
                         // --- HISTORICAL META STORE (Enables past date dropdown) ---
@@ -2351,6 +2436,7 @@ window.recalcInvigSlots = async function () {
                         sessionSnap.forEach(docSnap => {
                             const sd = docSnap.data();
                             const sk = `${sd.date} | ${sd.time}`;
+                            if (localTombstones[sk]) return;
                             if (sd.meta) allHistoricalMeta[sk] = {
                                 studentCount: sd.meta.studentCount || 0,
                                 normalCount: sd.meta.normalCount || 0,
@@ -2361,26 +2447,69 @@ window.recalcInvigSlots = async function () {
                         localStorage.setItem('examHistoricalMeta', JSON.stringify(allHistoricalMeta));
                         // ----------------------------------------------------------
 
-                        if (missingStudentsPromises.length > 0) await Promise.allSettled(missingStudentsPromises);
+                        if (sessionsNeedingFetch.length > 0) {
+                            const persistDownloadedSessions = async () => {
+                                if (allStudents.length === 0) return;
+                                const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                                const currentLocal = await loadExamDataIDB() || localDB;
+                                const keptLocal = currentLocal.filter(s => !updatedSessions.has(`${s.Date} | ${s.Time}`));
+                                const merged = [...keptLocal, ...allStudents];
+                                allStudentData = merged;
+                                await saveExamDataIDB(merged, true);
+                                try {
+                                    localStorage.setItem('examLocalSessionHashes', JSON.stringify(localSessionHashes));
+                                } catch(_) {}
+                                console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Cleansed and synced ${allStudents.length} records.`);
+                            };
 
-                        
-                        // 🛡️ [RESURRECTION FIX]: Session-Aware Merge
-                        if (allStudents.length > 0) {
-                            // 1. Identify which sessions are actually being updated from the cloud
-                            const updatedSessions = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                            const downloadSessionsTask = async (reportStep = null) => {
+                                try {
+                                    for (let idx = 0; idx < sessionsNeedingFetch.length; idx++) {
+                                        const item = sessionsNeedingFetch[idx];
+                                        const pct = Math.round(((idx + 1) / sessionsNeedingFetch.length) * 85);
+                                        reportStep?.(`Downloading session ${idx + 1}/${sessionsNeedingFetch.length}: ${item.sessionKey}...`, pct);
+                                        const fetchedStudents = await readSessionStudentsDoc(db, currentCollegeId, item.docId, { reportStep });
+                                        if (fetchedStudents.length > 0) {
+                                            allStudents.push(...fetchedStudents);
+                                            if (item.cloudSHash) {
+                                                localSessionHashes[item.sessionKey] = item.cloudSHash;
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (allStudents.length > 0) {
+                                        await persistDownloadedSessions();
+                                    }
+                                }
+                            };
 
-                            // 2. Filter localDB: Keep everything EXCEPT the sessions we are about to refresh
-                            // This ensures that deleted students STAY deleted because they aren't in the cloud update.
-                            const keptLocal = localDB.filter(s => {
-                                const sessionKey = `${s.Date} | ${s.Time}`;
-                                return !updatedSessions.has(sessionKey);
-                            });
-
-                            // 3. Merge the fresh session data into the clean local database
-                            const merged = [...keptLocal, ...allStudents];
-                            allStudentData = merged;
-                            await saveExamDataIDB(merged, true); 
-                            console.log(`🛡️ [Live Sync]: Session-Aware Merge Complete. Cleansed and synced ${allStudents.length} records.`);
+                            if (window._isAppFinalized && isFirebaseCloudUser()) {
+                                await runTrackedCloudSync({
+                                    title: 'Downloading Latest Session Data...',
+                                    detail: `Fetching updated records for ${sessionsNeedingFetch.length} session(s) from Cloud.`,
+                                    direction: 'download',
+                                    downloadSessions: sessionsNeedingFetch.map(x => x.sessionKey)
+                                }, downloadSessionsTask);
+                            } else {
+                                try {
+                                    await downloadSessionsTask((msg) => updateLoaderProgress(88, msg));
+                                } catch (dlErr) {
+                                    if (isFirebaseCloudUser()) {
+                                        console.warn("⚠️ Session download interrupted during startup:", dlErr);
+                                        const downloadedSet = new Set(allStudents.map(s => `${s.Date} | ${s.Time}`));
+                                        const failedKeys = sessionsNeedingFetch
+                                            .map(x => x.sessionKey)
+                                            .filter(sk => !downloadedSet.has(sk));
+                                        if (failedKeys.length > 0) {
+                                            recordPendingCloudSync({
+                                                downloadSessions: failedKeys,
+                                                errorReason: formatCloudSyncErrorReason(dlErr)
+                                            });
+                                            cloudSyncState.failedOnce = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         console.log("⚠️ Cloud sessions clean. Checking for local metadata fallback...");
@@ -2395,9 +2524,12 @@ window.recalcInvigSlots = async function () {
                         if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
                         if (typeof disable_all_report_buttons === 'function') disable_all_report_buttons(false);
 
-                        // 2. Store Metadata (Safe Sets)
+                        // 2. Store Metadata (Safe Sets + immediate Vault Tiering for >10 sessions)
                         if (cloudMetaFound) {
                             safeSetItem('examRoomAllotment', JSON.stringify(allAllotments));
+                            if (typeof initTwoTierStorageShield === 'function') {
+                                await initTwoTierStorageShield();
+                            }
                             safeSetItem('examQPCodes', JSON.stringify(allQPCodes));
                             safeSetItem('examAbsenteeList', JSON.stringify(allAbsentees));
                             
@@ -2489,6 +2621,14 @@ window.recalcInvigSlots = async function () {
             } catch (err) {
                 console.error("Hybrid fetch error:", err);
                 updateSyncStatus("Error", "error");
+                if (isFirebaseCloudUser()) {
+                    recordPendingCloudSync({
+                        downloadMetadata: true,
+                        errorReason: formatCloudSyncErrorReason(err)
+                    });
+                    cloudSyncState.failedOnce = true;
+                }
+                if (options && options.throwOnError) throw err;
             }
 
 // Final UI Load — guaranteed to run
@@ -2516,8 +2656,28 @@ loadInitialData();
             return JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
         };
 
+        window.refreshCloudStartupSync = async ({ reportStep = null, throwOnError = false } = {}) => {
+            reportStep?.("Refreshing configuration, rosters, and sessions from Cloud...", 35);
+            const preflightTasks = [
+                typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
+                typeof fetchAllocationData === 'function' ? fetchAllocationData() : Promise.resolve(),
+                typeof fetchStaffData === 'function' ? fetchStaffData() : Promise.resolve(),
+                typeof fetchSlotsData === 'function' ? fetchSlotsData() : Promise.resolve(),
+                typeof loadGlobalScribeList === 'function' ? loadGlobalScribeList() : Promise.resolve(),
+                typeof fetchTombstoneData === 'function' ? fetchTombstoneData() : Promise.resolve()
+            ];
+            if (throwOnError) {
+                await cloudOpWithNetworkGuard(Promise.all(preflightTasks), 'refreshing Cloud settings & rosters', 25000);
+            } else {
+                await Promise.all(preflightTasks);
+            }
+            reportStep?.("Synchronizing exam sessions from Cloud...", 70);
+            await fetchHeavyData({ throwOnError });
+        };
+
        (async () => {
         updateLoaderProgress(48, "Syncing staff & invigilation rosters...");
+        let startupFailed = false;
         try {
             await Promise.all([
                 typeof fetchSettingsData === 'function' ? fetchSettingsData() : Promise.resolve(),
@@ -2529,58 +2689,79 @@ loadInitialData();
             ]);
         } catch (e) {
             console.warn("Pre-flight data sync error:", e);
+            startupFailed = true;
+            if (isFirebaseCloudUser()) {
+                recordPendingCloudSync({
+                    downloadMetadata: true,
+                    errorReason: formatCloudSyncErrorReason(e)
+                });
+                cloudSyncState.failedOnce = true;
+            }
         }
         updateLoaderProgress(60, "Verifying student database cache...");
         await fetchHeavyData();
+        if (startupFailed && isFirebaseCloudUser()) {
+            updateSyncStatus("Offline / Cached Mode", "error");
+        }
         if (typeof finalizeAppLoad === 'function') await finalizeAppLoad();
-        
-          // --- NEW: Automatic Cloud Healing (Full V2 Reconstruction) ---
-        if (window.currentCollegeId && navigator.onLine) {
-            const students = await loadExamDataIDB() || [];
-            const needsRestoreSync = localStorage.getItem('pendingDriveRestoreSync') === 'true';
 
-            if (students.length > 0 && needsRestoreSync) {
-                console.log("🚀 Automatic Full Sync Triggered: Rebuilding Firebase Modular Sessions...");
-                
-                (async () => {
-                    // 1. Push Master Students
-                    await syncDataToCloud('baseData');
-                    
-                    // 2. Identify and Push All Restored Sessions
-                    const sessionKeys = new Set(students.map(s => `${s.Date} | ${s.Time}`));
-                    console.log(`🔄 Rebuilding ${sessionKeys.size} sessions in modular format...`);
-                    
-                    let i = 0;
-                    for (const skey of sessionKeys) {
-                        i++;
-                        updateSyncStatus(`Syncing Session ${i}/${sessionKeys.size}...`, "neutral");
-                        await syncSessionToCloud(skey);
+        // --- Automatic Cloud Healing (Guarded V2 Reconstruction) ---
+        if (window.currentCollegeId && localStorage.getItem('pendingDriveRestoreSync') === 'true') {
+            const students = await loadExamDataIDB() || [];
+            if (students.length > 0) {
+                console.log("🚀 Guarded Restore Rebuild Triggered: Syncing restored database & sessions...");
+                const sessionKeys = Array.from(new Set(students.map(s => `${s.Date} | ${s.Time}`)));
+                const rebuildRes = await runTrackedCloudSync({
+                    title: 'Finishing Restored Cloud Rebuild...',
+                    detail: `Uploading student database and ${sessionKeys.length} restored session(s) to Cloud.`,
+                    pendingSections: ['baseData'],
+                    pendingSessions: sessionKeys.map(sk => ({ sessionKey: sk, skipStaffSync: false, publicSeating: true }))
+                }, async (reportStep) => {
+                    reportStep('Uploading restored master database...', 20);
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                    for (let i = 0; i < sessionKeys.length; i++) {
+                        const skey = sessionKeys[i];
+                        const pct = 25 + Math.round(((i + 1) / Math.max(1, sessionKeys.length)) * 70);
+                        reportStep(`Syncing restored session ${i + 1}/${sessionKeys.length}: ${skey}...`, pct);
+                        await syncSessionToCloud(skey, false, { silent: true, throwOnError: true, reportStep });
                     }
-                    
                     localStorage.setItem('lastBaseDataSync', new Date().toISOString());
                     localStorage.removeItem('pendingDriveRestoreSync');
                     updateSyncStatus("Cloud Rebuild Complete!", "success");
-                    console.log("✅ Firebase is now fully synchronized with Restored Data.");
-                })();
+                });
+                if (!rebuildRes || !rebuildRes.ok) {
+                    console.warn("⚠️ Guarded restore rebuild paused; pending retry bar active.");
+                }
+            } else {
+                localStorage.removeItem('pendingDriveRestoreSync');
             }
         }
-
     })();
 }
 
 
 
 // Shared reader for V2 session_students (handles both inline and chunked payloads)
-async function readSessionStudentsDoc(db, cid, docId) {
+async function readSessionStudentsDoc(db, cid, docId, options = {}) {
     if (!db || !cid || !docId || !window.firebase) return [];
     const { getDoc, doc } = window.firebase;
-    const studentDoc = await getDoc(doc(db, 'colleges', cid, 'session_students', docId));
+    const studentDoc = await cloudOpWithNetworkGuard(
+        getDoc(doc(db, 'colleges', cid, 'session_students', docId)),
+        `checking student records (${docId})`,
+        20000
+    );
     if (!studentDoc.exists()) return [];
     const data = studentDoc.data();
     if (data.isChunked) {
         let fullPayload = "";
-        for (let i = 0; i < (data.totalChunks || 0); i++) {
-            const chunkSnap = await getDoc(doc(db, 'colleges', cid, 'session_students', `${docId}_chunk_${i}`));
+        const totalChunks = data.totalChunks || 0;
+        for (let i = 0; i < totalChunks; i++) {
+            options.reportStep?.(`Downloading batch ${i + 1}/${totalChunks} (${docId})...`, 25 + Math.round(((i + 1) / Math.max(1, totalChunks)) * 60));
+            const chunkSnap = await cloudOpWithNetworkGuard(
+                getDoc(doc(db, 'colleges', cid, 'session_students', `${docId}_chunk_${i}`)),
+                `downloading student batch ${i + 1}/${totalChunks} (${docId})`,
+                25000
+            );
             if (chunkSnap.exists()) fullPayload += chunkSnap.data().payload;
         }
         if (!fullPayload) return [];
@@ -2590,29 +2771,26 @@ async function readSessionStudentsDoc(db, cid, docId) {
     return Array.isArray(data.students) ? data.students : [];
 }
 
-// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE
-window.fetchHeavyDataOnDemand = async function(sessionKey) {
-    if (!sessionKey || !window.currentCollegeId) return;
+// ⚡ ON-DEMAND PAST EXAM FETCH ENGINE (Runs guarded download ONLY when local data missing & user has Cloud)
+window.fetchHeavyDataOnDemand = async function(sessionKey, options = {}) {
+    if (!sessionKey || !isFirebaseCloudUser()) return;
     
     const [date, time] = sessionKey.split(' | ');
-    // Skip if we already downloaded it previously
-    const hasLocals = allStudentData.some(s => s.Date === date.trim() && s.Time === time.trim());
-    if (hasLocals) return; 
+    const hasLocals = !options.forceDownload && allStudentData.some(s => s.Date === (date || '').trim() && s.Time === (time || '').trim());
+    if (hasLocals) return { ok: true, cached: true };
 
-    // Generate accurate ID using the same function as syncSessionToCloud
     const sessionIdStr = generateSessionId(sessionKey);
-
     updateSyncStatus("Downloading Past Exam Archive...", "neutral");
-    try {
+
+    const performOnDemandDownload = async (reportStep = null) => {
         const { getDoc, doc, db, collection, query, orderBy, getDocs } = window.firebase;
-        
+        const cid = getActiveCollegeId();
         console.log(`📡 Fetching historical data for ID: [${sessionIdStr}]`);
 
-        const freshStudents = await readSessionStudentsDoc(db, currentCollegeId, sessionIdStr);
-        
+        reportStep?.(`Checking Cloud records for ${sessionKey}...`, 20);
+        const freshStudents = await readSessionStudentsDoc(db, cid, sessionIdStr, { reportStep });
+
         if (freshStudents.length > 0) {
-            
-            // --- 🛡️ NEW: DEDUPLICATION SHIELD to block parallel-click bugs ---
             const getSmartSessionKey = (d, t) => {
                 const dNorm = (d || "").replace(/[./-]/g, '');
                 const tUpper = (t || "").toUpperCase();
@@ -2623,72 +2801,96 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
                 return `${dNorm}_${isAN ? 'AFTERNOON' : 'MORNING'}`;
             };
 
+            const targetSmartKey = getSmartSessionKey((date || '').trim(), (time || '').trim());
+            const baseList = options.forceDownload
+                ? allStudentData.filter(s => getSmartSessionKey(s.Date, s.Time) !== targetSmartKey)
+                : allStudentData;
+
             const uniqueMap = new Map();
-            [...allStudentData, ...freshStudents].forEach(s => {
+            [...baseList, ...freshStudents].forEach(s => {
                 const regNo = getRegNo(s);
                 const uKey = `${regNo}_${getSmartSessionKey(s.Date, s.Time)}`;
-                
                 if (regNo && !uniqueMap.has(uKey)) {
                     uniqueMap.set(uKey, s);
                 }
             });
-            
-            allStudentData = Array.from(uniqueMap.values());
-            // -----------------------------------------------------------------
 
-            jsonDataStore.innerHTML = JSON.stringify(allStudentData); // Sync the store
-            await saveExamDataIDB(allStudentData);
+            allStudentData = Array.from(uniqueMap.values());
+            if (typeof jsonDataStore !== 'undefined' && jsonDataStore) {
+                jsonDataStore.innerHTML = JSON.stringify(allStudentData);
+            }
+            await saveExamDataIDB(allStudentData, false, true);
             if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
             if (typeof updateDashboard === 'function') updateDashboard();
-
-            // Do NOT rebuild dropdowns here — selections would be lost.
-            // Each tab's change handler is responsible for rendering after this returns.
             updateSyncStatus("Past Exam Ready!", "success");
-
-        } else {
-             // 🛡️ SMART FALLBACK: Search older Firebase locations before giving up
-             console.log("⚠️ V2 Session Students empty. Checking original session document...");
-             updateSyncStatus("Checking Session Archive...", "neutral");
-             
-             const baseDoc = await getDoc(doc(db, 'colleges', currentCollegeId, 'sessions', sessionIdStr));
-             
-             if (baseDoc.exists() && baseDoc.data().students) {
-                 const students = baseDoc.data().students;
-                 allStudentData = [...allStudentData, ...students];
-                 await saveExamDataIDB(allStudentData);
-                 if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
-                 if (typeof updateDashboard === 'function') updateDashboard();
-                 updateSyncStatus("Restored from Legacy V2!", "success");
-                 return;
-             }
-
-             // LAST STAND: Check V1 Chunks
-             console.log("⚠️ Still empty. Checking V1 Chunks...");
-             const chunksRef = collection(db, "colleges", currentCollegeId, "data");
-             const q = query(chunksRef, orderBy("index"));
-             const chunkSnap = await getDocs(q);
-             
-             if (!chunkSnap.empty) {
-                 let fullPayload = "";
-                 chunkSnap.forEach(d => { if(d.id.startsWith("chunk_")) fullPayload += d.data().payload; });
-                 if (fullPayload) {
-                     const bulkData = JSON.parse(fullPayload);
-                     if (bulkData.examBaseData) {
-                         const students = JSON.parse(bulkData.examBaseData);
-                         allStudentData = [...allStudentData, ...students];
-                         await saveExamDataIDB(allStudentData);
-                         if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
-                         if (typeof updateDashboard === 'function') updateDashboard();
-                         updateSyncStatus("Restored from V1 Archive!", "success");
-                         return;
-                     }
-                 }
-             }
-
-             updateSyncStatus("No Master Data Found in Firebase", "error");
+            return { ok: true, count: freshStudents.length };
         }
+
+        // Legacy V2 fallback
+        reportStep?.(`Checking session archive (${sessionKey})...`, 55);
+        updateSyncStatus("Checking Session Archive...", "neutral");
+        const baseDoc = await cloudOpWithNetworkGuard(
+            getDoc(doc(db, 'colleges', cid, 'sessions', sessionIdStr)),
+            `checking legacy session archive (${sessionKey})`,
+            20000
+        );
+
+        if (baseDoc.exists() && baseDoc.data().students) {
+            const students = baseDoc.data().students;
+            allStudentData = [...allStudentData, ...students];
+            await saveExamDataIDB(allStudentData, false, true);
+            if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+            if (typeof updateDashboard === 'function') updateDashboard();
+            updateSyncStatus("Restored from Legacy V2!", "success");
+            return { ok: true, count: students.length };
+        }
+
+        // V1 chunks fallback
+        reportStep?.(`Checking V1 Cloud chunks (${sessionKey})...`, 75);
+        const chunksRef = collection(db, "colleges", cid, "data");
+        const q = query(chunksRef, orderBy("index"));
+        const chunkSnap = await cloudOpWithNetworkGuard(
+            getDocs(q),
+            `checking V1 cloud chunks (${sessionKey})`,
+            20000
+        );
+
+        if (!chunkSnap.empty) {
+            let fullPayload = "";
+            chunkSnap.forEach(d => { if (d.id.startsWith("chunk_")) fullPayload += d.data().payload; });
+            if (fullPayload) {
+                const bulkData = JSON.parse(fullPayload);
+                if (bulkData.examBaseData) {
+                    const students = JSON.parse(bulkData.examBaseData);
+                    allStudentData = [...allStudentData, ...students];
+                    await saveExamDataIDB(allStudentData, false, true);
+                    if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                    if (typeof updateDashboard === 'function') updateDashboard();
+                    updateSyncStatus("Restored from V1 Archive!", "success");
+                    return { ok: true, count: students.length };
+                }
+            }
+        }
+
+        updateSyncStatus("No Master Data Found in Cloud", "error");
+        return { ok: true, empty: true };
+    };
+
+    if (!options.silentTracked && cloudSyncState.activeTrackedDepth === 0) {
+        return await runTrackedCloudSync({
+            title: 'Downloading Session Data from Cloud...',
+            detail: `Fetching student records for ${sessionKey}. Please keep this tab open.`,
+            direction: 'download',
+            downloadSessions: [sessionKey]
+        }, performOnDemandDownload);
+    }
+
+    try {
+        return await performOnDemandDownload(options.reportStep || null);
     } catch (e) {
         console.error("Fetch past exam heavy data error:", e);
+        if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
+        return { ok: false, error: e };
     }
 };
 
@@ -2732,33 +2934,26 @@ window.fetchHeavyDataOnDemand = async function(sessionKey) {
         });
     };
 
-// 🛡️ UNIVERSAL CASCADING PURGE: Purges session across Browser, Firebase Cloud, and Google Drive
-window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false) {
-    if (!sessionKey) return;
+// 🛡️ UNIVERSAL CASCADING PURGE: Purges exam session across Browser, Cloud, and Student Portal (NEVER touches Invigilation Slots/Attendance/Volunteering)
+window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false, options = {}) {
+    if (!sessionKey) return { ok: true, skipped: true };
     console.log(`🗑️ [Cascade Delete]: Executing universal purge for "${sessionKey}"...`);
 
-    // 1. TOMBSTONE REGISTRATION (Prevents any future resurrection from cloud, vault, or drive)
+    // 1. LOCAL TOMBSTONE REGISTRATION (Prevents resurrection from Cloud, Vault, or Drive)
+    let tombstones = {};
     try {
-        const tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
+        tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
         tombstones[sessionKey] = {
             deletedAt: Date.now(),
             deletedBy: (currentUser && currentUser.email) || localStorage.getItem('last_user_email') || 'admin',
             reason: 'explicit_deletion'
         };
         localStorage.setItem('examDeletedSessions', JSON.stringify(tombstones));
-
-        // Sync tombstone to cloud
-        const cid = window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null) || localStorage.getItem('my_college_id');
-        if (cid && window.firebase && navigator.onLine) {
-            const { doc, setDoc } = window.firebase;
-            const tombRef = doc(window.firebase.db, 'colleges', cid, 'system_data', 'tombstones');
-            await setDoc(tombRef, { tombstones }, { merge: true }).catch(err => console.warn("Tombstone cloud sync warning:", err));
-        }
     } catch(err) {
         console.warn("Tombstone registration warning:", err);
     }
 
-    // 2. LOCAL BROWSER PURGE (LocalStorage & IndexedDB)
+    // 2. LOCAL BROWSER PURGE (LocalStorage & IndexedDB — Invigilation Slots intentionally preserved!)
     try {
         // A. Purge IndexedDB Allotment Vault
         if (typeof window.deleteRoomAllotmentIDB === 'function') {
@@ -2788,12 +2983,12 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
             await saveExamDataIDB(allStudentData, true);
         }
 
-        // D. Purge from LocalStorage JSON dictionaries
+        // D. Purge from LocalStorage JSON dictionaries (Leave 'examInvigilationSlots' untouched!)
         const skClean = sessionKey.replace(/\s+/g, ' ').trim();
         const skNoSpace = sessionKey.replace(/\s*\|\s*/g, '|').trim();
         const skWithSpace = skNoSpace.replace('|', ' | ');
 
-        ['examRoomAllotment', 'examScribeAllotment', 'examAbsenteeList', 'examQPCodes', 'examInvigilatorMapping', 'examHistoricalMeta', 'examInvigilationSlots'].forEach(k => {
+        ['examRoomAllotment', 'examScribeAllotment', 'examAbsenteeList', 'examQPCodes', 'examInvigilatorMapping', 'examHistoricalMeta', 'examLocalSessionHashes'].forEach(k => {
             try {
                 const m = JSON.parse(localStorage.getItem(k) || '{}');
                 if (m) {
@@ -2816,54 +3011,115 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
         console.warn("Local cascade purge warning:", err);
     }
 
-    // 3. FIREBASE CLOUD PURGE (Firestore & Storage)
-    const cid = window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null) || localStorage.getItem('my_college_id');
-    if (cid && window.firebase && navigator.onLine) {
-        try {
-            const { db, doc, deleteDoc, getDoc, setDoc, storage, ref, deleteObject } = window.firebase;
-            const sessionId = generateSessionId(sessionKey);
+    // 3. CLOUD PURGE (Network-guarded + Pending Retry Queue)
+    const runCloudPurge = async (reportStep = null) => {
+        const cid = getActiveCollegeId();
+        if (!cid || !window.firebase) return { ok: true, skipped: true };
+        const { db, doc, deleteDoc, getDoc, setDoc, storage, ref, deleteObject } = window.firebase;
+        const sessionId = generateSessionId(sessionKey);
 
-            // A. Delete main session document
-            await deleteDoc(doc(db, 'colleges', cid, 'sessions', sessionId)).catch(() => {});
+        reportStep?.(`Registering cloud tombstone (${sessionKey})...`, 20);
+        const tombRef = doc(db, 'colleges', cid, 'system_data', 'tombstones');
+        await cloudOpWithNetworkGuard(
+            setDoc(tombRef, { tombstones }, { merge: true }),
+            `saving deletion tombstone (${sessionKey})`,
+            20000
+        );
 
-            // B. Delete student documents and chunks
-            const studentDocRef = doc(db, 'colleges', cid, 'session_students', sessionId);
-            const studentSnap = await getDoc(studentDocRef).catch(() => null);
-            if (studentSnap && studentSnap.exists()) {
-                const sData = studentSnap.data();
-                if (sData.isChunked && sData.totalChunks) {
-                    for (let i = 0; i < sData.totalChunks; i++) {
-                        await deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)).catch(() => {});
-                    }
+        reportStep?.(`Deleting session metadata (${sessionKey})...`, 40);
+        await cloudOpWithNetworkGuard(
+            deleteDoc(doc(db, 'colleges', cid, 'sessions', sessionId)),
+            `deleting session header (${sessionKey})`,
+            20000
+        );
+
+        reportStep?.(`Deleting session student records (${sessionKey})...`, 60);
+        const studentDocRef = doc(db, 'colleges', cid, 'session_students', sessionId);
+        const studentSnap = await cloudOpWithNetworkGuard(
+            getDoc(studentDocRef),
+            `checking session students for delete (${sessionKey})`,
+            20000
+        );
+        if (studentSnap && studentSnap.exists()) {
+            const sData = studentSnap.data();
+            if (sData.isChunked && sData.totalChunks) {
+                for (let i = 0; i < sData.totalChunks; i++) {
+                    await cloudOpWithNetworkGuard(
+                        deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)),
+                        `deleting student batch ${i + 1}/${sData.totalChunks} (${sessionKey})`,
+                        20000
+                    );
                 }
-                await deleteDoc(studentDocRef).catch(() => {});
             }
+            await cloudOpWithNetworkGuard(
+                deleteDoc(studentDocRef),
+                `deleting session student doc (${sessionKey})`,
+                20000
+            );
+        }
 
-            // C. Delete public seating
-            const chunkId = `${cid}_${sessionId}`;
-            await deleteDoc(doc(db, 'public_seating', chunkId)).catch(() => {});
+        reportStep?.(`Removing Student Portal seating (${sessionKey})...`, 80);
+        const chunkId = `${cid}_${sessionId}`;
+        await cloudOpWithNetworkGuard(
+            deleteDoc(doc(db, 'public_seating', chunkId)),
+            `removing Student Portal session (${sessionKey})`,
+            20000
+        );
+
+        if (!skipIndexUpdate) {
             const indexRef = doc(db, 'public_seating', cid);
-            const indexSnap = await getDoc(indexRef).catch(() => null);
+            const indexSnap = await cloudOpWithNetworkGuard(
+                getDoc(indexRef),
+                `reading Student Portal index (${sessionKey})`,
+                20000
+            );
             if (indexSnap && indexSnap.exists()) {
                 const data = indexSnap.data();
                 if (data.sessions && data.sessions[sessionKey]) {
                     delete data.sessions[sessionKey];
-                    if (!skipIndexUpdate) {
-                        await setDoc(indexRef, data).catch(() => {});
-                    }
+                    await cloudOpWithNetworkGuard(
+                        setDoc(indexRef, data),
+                        `updating Student Portal index (${sessionKey})`,
+                        20000
+                    );
                 }
             }
+        }
 
-            // D. Delete Storage historical file if date has no other sessions
-            const dateStr = sessionKey.split(' | ')[0].trim();
-            const currentRegistry = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
-            const sessionsForThisDate = currentRegistry.filter(sk => sk.startsWith(dateStr));
-            if (sessionsForThisDate.length <= 1 && storage) {
+        // Delete Storage historical file if date has no other sessions
+        const dateStr = sessionKey.split(' | ')[0].trim();
+        const currentRegistry = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
+        const sessionsForThisDate = currentRegistry.filter(sk => sk.startsWith(dateStr));
+        if (sessionsForThisDate.length === 0 && storage) {
+            try {
                 const storageRef = ref(storage, `historical_sessions/${cid}/${dateStr}.json`);
-                await deleteObject(storageRef).catch(() => {});
+                await cloudOpWithNetworkGuard(
+                    deleteObject(storageRef),
+                    `removing cloud archive (${dateStr})`,
+                    20000
+                );
+            } catch (stErr) {
+                if (!(stErr && (stErr.code === 'storage/object-not-found' || /object-not-found|does not exist/i.test(stErr.message || '')))) {
+                    throw stErr;
+                }
             }
-        } catch (err) {
-            console.warn("Cloud cascade purge warning:", err);
+        }
+        return { ok: true };
+    };
+
+    if (isFirebaseCloudUser()) {
+        if (!options.silentTracked && cloudSyncState.activeTrackedDepth === 0) {
+            const syncRes = await runTrackedCloudSync({
+                title: 'Removing Session from Cloud...',
+                detail: `Deleting ${sessionKey} and updating Student Portal.`,
+                deleteSessions: [sessionKey]
+            }, runCloudPurge);
+            if (!syncRes || !syncRes.ok) {
+                if (typeof updateSyncStatus === 'function') updateSyncStatus("Delete Pending Sync", "error");
+                return syncRes;
+            }
+        } else {
+            await runCloudPurge(options.reportStep || null);
         }
     }
 
@@ -2873,42 +3129,1030 @@ window.cascadeDeleteSession = async function(sessionKey, skipIndexUpdate = false
     }
 
     if (typeof updateSyncStatus === 'function') updateSyncStatus("Session Purged (All Tiers)", "success");
+    return { ok: true };
 };
 
 // Aliased so all existing delete callers execute full multi-tier cascade
-async function deleteSessionFromCloud(sessionKey, skipIndexUpdate = false) {
-    await window.cascadeDeleteSession(sessionKey, skipIndexUpdate);
+async function deleteSessionFromCloud(sessionKey, skipIndexUpdate = false, options = {}) {
+    return await window.cascadeDeleteSession(sessionKey, skipIndexUpdate, options);
 }
 window.deleteSessionFromCloud = deleteSessionFromCloud;
 
-    
+    // =========================================================================
+    // ☁️ GUARDED CLOUD SYNC ENGINE (Cloud Users Only)
+    //   • 1st sync attempt while healthy: Full-Screen Blurred Sync Overlay
+    //   • Connectivity missing or lost mid-way: Explicit Error Alert + Pending Queue
+    //   • Further attempts / auto-retry on 'online': Conspicuous Top Bar Animation
+    //   • Non-Cloud / Local / Drive users: Completely bypassed
+    // =========================================================================
+    const PENDING_CLOUD_SYNC_KEY = 'examPendingCloudSyncs';
+    const cloudSyncState = {
+        failedOnce: false,
+        activeTrackedDepth: 0,
+        isRetrying: false,
+        retryAutoTimer: null,
+        bannerSuccessTimer: null,
+        blurHideTimer: null,
+        queueChain: Promise.resolve(),
+        currentStepReporter: null,
+        sessions: new Map(), // sessionKey -> { skipStaffSync: boolean, publicSeating: boolean, allotmentPending: boolean }
+        deleteSessions: new Set(), // sessionKeys pending Cloud & Portal deletion
+        sections: new Set(), // 'settings' | 'ops' | 'allocation' | 'staff' | 'baseData'
+        downloadBaseData: false,
+        downloadSessions: new Set(), // sessionKeys whose latest cloud data needs download
+        downloadMetadata: false, // full metadata/sessions list retry flag when startup fetch failed
+        lastError: '',
+        lastFailedAt: 0
+    };
 
+    function getActiveCollegeId() {
+        return window.currentCollegeId || (typeof currentCollegeId !== 'undefined' ? currentCollegeId : null) || null;
+    }
 
+    function isFirebaseCloudUser() {
+        return Boolean(window.firebase && typeof currentUser !== 'undefined' && currentUser && getActiveCollegeId());
+    }
+    window.isFirebaseCloudUser = isFirebaseCloudUser;
 
-    
-   async function syncSessionToCloud(sessionKey, skipStaffSync = false) {
+    function hasUploadPendingSyncs() {
+        return cloudSyncState.sessions.size > 0 || cloudSyncState.sections.size > 0 || cloudSyncState.deleteSessions.size > 0;
+    }
+
+    function hasDownloadPendingSyncs() {
+        return Boolean(cloudSyncState.downloadBaseData) || cloudSyncState.downloadSessions.size > 0 || Boolean(cloudSyncState.downloadMetadata);
+    }
+
+    function hasPendingCloudSyncs() {
+        return hasUploadPendingSyncs() || hasDownloadPendingSyncs();
+    }
+    window.hasPendingCloudSyncs = hasPendingCloudSyncs;
+
+    function hasPendingCloudSessionSync(sessionKey) {
+        if (!sessionKey) return false;
+        return cloudSyncState.sessions.has(sessionKey);
+    }
+
+    function hasPendingCloudSectionSync(sectionName) {
+        if (!sectionName) return false;
+        return cloudSyncState.sections.has(sectionName);
+    }
+
+    function persistPendingCloudSyncState() {
+        try {
+            const cid = getActiveCollegeId();
+            if (!cid) return;
+            if (!hasPendingCloudSyncs()) {
+                localStorage.removeItem(PENDING_CLOUD_SYNC_KEY);
+                return;
+            }
+            const payload = {
+                collegeId: cid,
+                lastError: cloudSyncState.lastError || '',
+                lastFailedAt: cloudSyncState.lastFailedAt || Date.now(),
+                sections: Array.from(cloudSyncState.sections),
+                sessions: Array.from(cloudSyncState.sessions.entries()).map(([sessionKey, meta]) => ({
+                    sessionKey,
+                    skipStaffSync: Boolean(meta?.skipStaffSync),
+                    publicSeating: Boolean(meta?.publicSeating),
+                    allotmentPending: Boolean(meta?.allotmentPending)
+                })),
+                deleteSessions: Array.from(cloudSyncState.deleteSessions),
+                downloadBaseData: Boolean(cloudSyncState.downloadBaseData),
+                downloadSessions: Array.from(cloudSyncState.downloadSessions),
+                downloadMetadata: Boolean(cloudSyncState.downloadMetadata)
+            };
+            localStorage.setItem(PENDING_CLOUD_SYNC_KEY, JSON.stringify(payload));
+        } catch (e) {
+            console.warn('Could not persist pending cloud sync state:', e);
+        }
+    }
+
+    function hydratePendingCloudSyncState(collegeId) {
+        const cid = collegeId || getActiveCollegeId();
+        cloudSyncState.sessions.clear();
+        cloudSyncState.deleteSessions.clear();
+        cloudSyncState.sections.clear();
+        cloudSyncState.downloadBaseData = false;
+        cloudSyncState.downloadSessions.clear();
+        cloudSyncState.downloadMetadata = false;
+        cloudSyncState.failedOnce = false;
+        cloudSyncState.lastError = '';
+        cloudSyncState.lastFailedAt = 0;
+
+        if (!cid || typeof currentUser === 'undefined' || !currentUser || !window.firebase) {
+            renderCloudSyncTopBanner('hidden');
+            return;
+        }
+
+        try {
+            const raw = localStorage.getItem(PENDING_CLOUD_SYNC_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.collegeId === cid) {
+                    (parsed.sections || []).forEach(sec => {
+                        if (sec && sec !== 'slots') cloudSyncState.sections.add(sec);
+                    });
+                    (parsed.sessions || []).forEach(item => {
+                        if (item && item.sessionKey) {
+                            cloudSyncState.sessions.set(item.sessionKey, {
+                                skipStaffSync: Boolean(item.skipStaffSync),
+                                publicSeating: Boolean(item.publicSeating),
+                                allotmentPending: Boolean(item.allotmentPending)
+                            });
+                            if (item.allotmentPending && typeof currentSessionKey !== 'undefined' && item.sessionKey === currentSessionKey) {
+                                hasUnsavedAllotment = true;
+                            }
+                        }
+                    });
+                    (parsed.deleteSessions || []).forEach(sk => {
+                        if (sk) {
+                            cloudSyncState.deleteSessions.add(sk);
+                            cloudSyncState.sessions.delete(sk);
+                            cloudSyncState.downloadSessions.delete(sk);
+                        }
+                    });
+                    if (parsed.downloadBaseData) {
+                        cloudSyncState.downloadBaseData = true;
+                    }
+                    (parsed.downloadSessions || []).forEach(sk => {
+                        if (sk && !cloudSyncState.deleteSessions.has(sk)) cloudSyncState.downloadSessions.add(sk);
+                    });
+                    if (parsed.downloadMetadata) {
+                        cloudSyncState.downloadMetadata = true;
+                    }
+                    if (hasPendingCloudSyncs()) {
+                        cloudSyncState.failedOnce = true;
+                        cloudSyncState.lastError = parsed.lastError || 'Previous sync did not finish.';
+                        cloudSyncState.lastFailedAt = parsed.lastFailedAt || Date.now();
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('Failed to parse persisted pending cloud sync state:', e);
+        }
+
+        if (cloudSyncState.failedOnce && hasPendingCloudSyncs()) {
+            renderCloudSyncTopBanner('failed');
+            if (navigator.onLine && window._isAppFinalized) {
+                scheduleAutoRetryPendingCloudSync(1200);
+            }
+        } else {
+            renderCloudSyncTopBanner('hidden');
+        }
+    }
+
+    function resetCloudSyncUIOnLogout() {
+        if (cloudSyncState.retryAutoTimer) {
+            clearTimeout(cloudSyncState.retryAutoTimer);
+            cloudSyncState.retryAutoTimer = null;
+        }
+        cloudSyncState.sessions.clear();
+        cloudSyncState.deleteSessions.clear();
+        cloudSyncState.sections.clear();
+        cloudSyncState.downloadBaseData = false;
+        cloudSyncState.downloadSessions.clear();
+        cloudSyncState.downloadMetadata = false;
+        cloudSyncState.failedOnce = false;
+        cloudSyncState.activeTrackedDepth = 0;
+        cloudSyncState.isRetrying = false;
+        window._isTrackedCloudSyncRunning = false;
+        hideCloudSyncBlurOverlay(false);
+        renderCloudSyncTopBanner('hidden');
+    }
+
+    function recordPendingCloudSync({ sessions = [], deleteSessions = [], sections = [], downloadBaseData = false, downloadSessions = [], downloadMetadata = false, errorReason = '' } = {}) {
+        (deleteSessions || []).forEach(sk => {
+            if (!sk) return;
+            cloudSyncState.deleteSessions.add(sk);
+            cloudSyncState.sessions.delete(sk);
+            cloudSyncState.downloadSessions.delete(sk);
+        });
+        (sessions || []).forEach(entry => {
+            if (!entry) return;
+            const sk = typeof entry === 'string' ? entry : entry.sessionKey;
+            if (!sk) return;
+            cloudSyncState.deleteSessions.delete(sk);
+            const existing = cloudSyncState.sessions.get(sk) || {
+                skipStaffSync: true,
+                publicSeating: false,
+                allotmentPending: false
+            };
+            const nextSkipStaff = (typeof entry === 'object' && entry.skipStaffSync === false)
+                ? false
+                : (existing.skipStaffSync && (typeof entry !== 'object' || entry.skipStaffSync !== false));
+            cloudSyncState.sessions.set(sk, {
+                skipStaffSync: nextSkipStaff,
+                publicSeating: Boolean(existing.publicSeating || (typeof entry === 'object' && entry.publicSeating)),
+                allotmentPending: Boolean(existing.allotmentPending || (typeof entry === 'object' && entry.allotmentPending))
+            });
+        });
+        (sections || []).forEach(sec => {
+            if (sec && sec !== 'heavy') {
+                cloudSyncState.sections.add(sec);
+            }
+        });
+        if (downloadBaseData) {
+            cloudSyncState.downloadBaseData = true;
+        }
+        (downloadSessions || []).forEach(sk => {
+            if (sk && !cloudSyncState.deleteSessions.has(sk)) cloudSyncState.downloadSessions.add(sk);
+        });
+        if (downloadMetadata) {
+            cloudSyncState.downloadMetadata = true;
+        }
+        if (errorReason) cloudSyncState.lastError = errorReason;
+        cloudSyncState.lastFailedAt = Date.now();
+        persistPendingCloudSyncState();
+    }
+
+    function clearPendingCloudSession(sessionKey) {
+        if (!sessionKey) return;
+        cloudSyncState.sessions.delete(sessionKey);
+        persistPendingCloudSyncState();
+    }
+
+    function clearPendingCloudSection(sectionName) {
+        if (!sectionName) return;
+        cloudSyncState.sections.delete(sectionName);
+        persistPendingCloudSyncState();
+    }
+
+    function makeCloudSyncError(message, code = 'CLOUD_ERROR', cause = null) {
+        const err = new Error(message);
+        err.code = code;
+        err.isCloudSyncError = true;
+        if (cause) err.cause = cause;
+        return err;
+    }
+
+    function formatCloudSyncErrorReason(err) {
+        if (!err) return 'Unknown cloud sync error.';
+        if (err.code === 'CLOUD_CONNECTION_LOST') {
+            return 'Internet connection was lost halfway during syncing.';
+        }
+        if (err.code === 'CLOUD_OFFLINE' || !navigator.onLine) {
+            return 'No internet connection.';
+        }
+        if (err.code === 'CLOUD_TIMEOUT' || err.code === 'timeout') {
+            return 'Connection stalled or timed out while syncing to Cloud.';
+        }
+        if (err.code === 'permission-denied' || (err.message && (err.message.includes('Missing or insufficient permissions') || err.message.includes('row-level security')))) {
+            return 'Cloud permission denied.';
+        }
+        return err.message || String(err);
+    }
+
+    async function cloudOpWithNetworkGuard(operationFnOrPromise, stepLabel = 'Cloud upload', timeoutMs = 20000, abortController = null) {
+        if (!navigator.onLine) {
+            if (abortController && typeof abortController.abort === 'function') {
+                try { abortController.abort(); } catch (_) {}
+            }
+            throw makeCloudSyncError(`No internet connection during ${stepLabel}.`, 'CLOUD_OFFLINE');
+        }
+
+        let onOffline = null;
+        let timerId = null;
+
+        const offlinePromise = new Promise((_, reject) => {
+            onOffline = () => {
+                if (abortController && typeof abortController.abort === 'function') {
+                    try { abortController.abort(); } catch (_) {}
+                }
+                reject(makeCloudSyncError(`Connectivity lost halfway during ${stepLabel}.`, 'CLOUD_CONNECTION_LOST'));
+            };
+            window.addEventListener('offline', onOffline, { once: true });
+        });
+
+        const timeoutPromise = new Promise((_, reject) => {
+            timerId = setTimeout(() => {
+                if (abortController && typeof abortController.abort === 'function') {
+                    try { abortController.abort(); } catch (_) {}
+                }
+                reject(makeCloudSyncError(`Timed out while ${stepLabel}.`, 'CLOUD_TIMEOUT'));
+            }, timeoutMs);
+        });
+
+        const opPromise = (typeof operationFnOrPromise === 'function')
+            ? Promise.resolve().then(() => operationFnOrPromise())
+            : Promise.resolve(operationFnOrPromise);
+
+        try {
+            const res = await Promise.race([opPromise, offlinePromise, timeoutPromise]);
+            if (!navigator.onLine) {
+                throw makeCloudSyncError(`Connectivity lost during ${stepLabel}.`, 'CLOUD_CONNECTION_LOST');
+            }
+            return res;
+        } finally {
+            if (timerId) clearTimeout(timerId);
+            if (onOffline) window.removeEventListener('offline', onOffline);
+        }
+    }
+
+    function showCloudSyncBlurOverlay(title, detail, stepText = 'Connecting to Cloud...', percent = 15) {
+        const overlay = document.getElementById('cloud-sync-blur-overlay');
+        if (!overlay) return;
+        if (cloudSyncState.blurHideTimer) {
+            clearTimeout(cloudSyncState.blurHideTimer);
+            cloudSyncState.blurHideTimer = null;
+        }
+        const spinner = document.getElementById('cloud-sync-blur-spinner');
+        const iconEl = document.getElementById('cloud-sync-blur-icon');
+        const titleEl = document.getElementById('cloud-sync-blur-title');
+        const detailEl = document.getElementById('cloud-sync-blur-detail');
+        const stepEl = document.getElementById('cloud-sync-blur-step');
+        const fillEl = document.getElementById('cloud-sync-blur-progress-fill');
+        const runnerEl = document.getElementById('cloud-sync-blur-runner');
+
+        if (spinner) spinner.classList.remove('hidden');
+        if (iconEl) {
+            iconEl.className = 'w-11 h-11 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center shadow-inner';
+            iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0 3 3m-3-3-3 3M6.75 19.5a4.5 4.5 0 0 1-1.41-8.775 5.25 5.25 0 0 1 10.233-2.33 3 3 0 0 1 3.758 3.848A3.752 3.752 0 0 1 18 19.5H6.75Z" /></svg>`;
+        }
+        if (titleEl) titleEl.textContent = title || 'Syncing to Cloud...';
+        if (detailEl) detailEl.textContent = detail || 'Uploading your changes to Cloud. Please wait until confirmation.';
+        if (stepEl) {
+            stepEl.textContent = stepText || 'Connecting to Cloud...';
+            stepEl.className = 'mt-2.5 text-[11px] font-semibold text-indigo-700';
+        }
+        if (fillEl) {
+            fillEl.style.width = `${Math.max(8, Math.min(98, percent || 15))}%`;
+            fillEl.className = 'h-full bg-indigo-600 transition-all duration-300 ease-out rounded-full';
+        }
+        if (runnerEl) runnerEl.classList.remove('hidden');
+
+        overlay.classList.remove('hidden', 'opacity-0');
+    }
+
+    function updateCloudSyncBlurOverlay(stepText, percent = null, detailText = null) {
+        const stepEl = document.getElementById('cloud-sync-blur-step');
+        const detailEl = document.getElementById('cloud-sync-blur-detail');
+        const fillEl = document.getElementById('cloud-sync-blur-progress-fill');
+        if (stepText && stepEl) stepEl.textContent = stepText;
+        if (detailText && detailEl) detailEl.textContent = detailText;
+        if (typeof percent === 'number' && fillEl) {
+            fillEl.style.width = `${Math.max(8, Math.min(98, percent))}%`;
+        }
+    }
+
+    function hideCloudSyncBlurOverlay(showSuccessFirst = false) {
+        const overlay = document.getElementById('cloud-sync-blur-overlay');
+        if (!overlay) return Promise.resolve();
+        if (cloudSyncState.blurHideTimer) {
+            clearTimeout(cloudSyncState.blurHideTimer);
+            cloudSyncState.blurHideTimer = null;
+        }
+        if (!showSuccessFirst) {
+            overlay.classList.add('hidden');
+            return Promise.resolve();
+        }
+        const spinner = document.getElementById('cloud-sync-blur-spinner');
+        const iconEl = document.getElementById('cloud-sync-blur-icon');
+        const titleEl = document.getElementById('cloud-sync-blur-title');
+        const stepEl = document.getElementById('cloud-sync-blur-step');
+        const fillEl = document.getElementById('cloud-sync-blur-progress-fill');
+        const runnerEl = document.getElementById('cloud-sync-blur-runner');
+
+        if (spinner) spinner.classList.add('hidden');
+        if (runnerEl) runnerEl.classList.add('hidden');
+        if (fillEl) {
+            fillEl.style.width = '100%';
+            fillEl.className = 'h-full bg-emerald-500 transition-all duration-200 ease-out rounded-full';
+        }
+        if (iconEl) {
+            iconEl.className = 'w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center shadow-inner';
+            iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="w-7 h-7"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>`;
+        }
+        if (titleEl) titleEl.textContent = 'Synced to Cloud!';
+        if (stepEl) {
+            stepEl.textContent = 'All data saved and portals updated.';
+            stepEl.className = 'mt-2.5 text-[11px] font-bold text-emerald-700';
+        }
+
+        return new Promise(resolve => {
+            cloudSyncState.blurHideTimer = setTimeout(() => {
+                overlay.classList.add('hidden');
+                cloudSyncState.blurHideTimer = null;
+                resolve();
+            }, 480);
+        });
+    }
+
+    function describePendingCloudItems() {
+        const parts = [];
+        cloudSyncState.sections.forEach(sec => {
+            const labels = {
+                settings: 'Settings',
+                staff: 'Staff & Mapping',
+                allocation: 'Scribe List',
+                ops: 'Exam Sessions',
+                baseData: 'Student Database'
+            };
+            parts.push(labels[sec] || sec);
+        });
+        cloudSyncState.sessions.forEach((meta, sk) => {
+            parts.push(meta?.allotmentPending ? `Room Allotment (${sk})` : `Session (${sk})`);
+        });
+        cloudSyncState.deleteSessions.forEach(sk => {
+            parts.push(`Delete Session (${sk})`);
+        });
+        if (cloudSyncState.downloadBaseData) {
+            parts.push('Download Student Database');
+        }
+        cloudSyncState.downloadSessions.forEach(sk => {
+            parts.push(`Download Session (${sk})`);
+        });
+        if (cloudSyncState.downloadMetadata) {
+            parts.push('Sync Cloud Sessions & Config');
+        }
+        return parts;
+    }
+
+    function renderCloudSyncTopBanner(forcedMode = null, customText = null) {
+        const banner = document.getElementById('cloud-sync-top-banner');
+        if (!banner) return;
+
+        if (!isFirebaseCloudUser()) {
+            banner.classList.add('hidden');
+            return;
+        }
+
+        if (cloudSyncState.bannerSuccessTimer && forcedMode !== 'success') {
+            clearTimeout(cloudSyncState.bannerSuccessTimer);
+            cloudSyncState.bannerSuccessTimer = null;
+        }
+
+        let mode = forcedMode;
+        if (!mode) {
+            mode = (cloudSyncState.failedOnce || hasPendingCloudSyncs()) ? 'failed' : 'hidden';
+        }
+
+        if (mode === 'hidden') {
+            banner.classList.add('hidden');
+            return;
+        }
+
+        const animStrip = document.getElementById('cloud-sync-top-bar-anim');
+        const iconEl = document.getElementById('cloud-sync-top-icon');
+        const titleEl = document.getElementById('cloud-sync-top-title');
+        const countEl = document.getElementById('cloud-sync-top-count');
+        const detailEl = document.getElementById('cloud-sync-top-detail');
+        const retryBtn = document.getElementById('cloud-sync-top-retry-btn');
+
+        const pendingList = describePendingCloudItems();
+        const totalPending = cloudSyncState.sections.size + cloudSyncState.sessions.size + cloudSyncState.deleteSessions.size + (cloudSyncState.downloadBaseData ? 1 : 0) + cloudSyncState.downloadSessions.size + (cloudSyncState.downloadMetadata ? 1 : 0);
+        const downloadOnlyPending = hasDownloadPendingSyncs() && !hasUploadPendingSyncs();
+
+        if (mode === 'syncing') {
+            banner.className = 'shrink-0 w-full z-40 relative bg-indigo-50 border-b border-indigo-300 text-indigo-950 shadow-md transition-colors duration-200';
+            if (animStrip) animStrip.classList.remove('hidden');
+            if (iconEl) {
+                iconEl.className = 'w-7 h-7 rounded-full bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm';
+                iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-4 h-4 animate-spin"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>`;
+            }
+            if (titleEl) titleEl.textContent = downloadOnlyPending ? 'Downloading Latest Data from Cloud...' : 'Syncing Pending Data to Cloud...';
+            if (countEl) {
+                countEl.textContent = totalPending > 0 ? `${totalPending} syncing` : 'Syncing';
+                countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-600 text-white animate-pulse';
+            }
+            if (detailEl) {
+                detailEl.textContent = customText || (pendingList.length ? `Syncing: ${pendingList.slice(0, 3).join(', ')}` : 'Synchronizing with Cloud...');
+                detailEl.className = 'text-[11px] font-semibold text-indigo-800 truncate';
+            }
+            if (retryBtn) {
+                retryBtn.disabled = true;
+                retryBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-extrabold bg-indigo-400 text-white shadow-sm border border-indigo-500 flex items-center gap-1.5 shrink-0 cursor-not-allowed opacity-80';
+                retryBtn.innerHTML = `<span>Syncing...</span>`;
+            }
+            banner.classList.remove('hidden');
+            return;
+        }
+
+        if (mode === 'success') {
+            banner.className = 'shrink-0 w-full z-40 relative bg-emerald-50 border-b border-emerald-300 text-emerald-950 shadow-md transition-colors duration-200';
+            if (animStrip) animStrip.classList.add('hidden');
+            if (iconEl) {
+                iconEl.className = 'w-7 h-7 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0 shadow-sm';
+                iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor" class="w-4 h-4"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" /></svg>`;
+            }
+            if (titleEl) titleEl.textContent = 'All Data Synced to Cloud!';
+            if (countEl) {
+                countEl.textContent = 'Synced';
+                countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-600 text-white';
+            }
+            if (detailEl) {
+                detailEl.textContent = customText || 'Cloud data is up to date and portals are synchronized.';
+                detailEl.className = 'text-[11px] font-semibold text-emerald-800 truncate';
+            }
+            if (retryBtn) {
+                retryBtn.classList.add('hidden');
+            }
+            banner.classList.remove('hidden');
+            cloudSyncState.bannerSuccessTimer = setTimeout(() => {
+                cloudSyncState.bannerSuccessTimer = null;
+                if (!cloudSyncState.failedOnce && !hasPendingCloudSyncs()) {
+                    banner.classList.add('hidden');
+                    if (retryBtn) retryBtn.classList.remove('hidden');
+                }
+            }, 2600);
+            return;
+        }
+
+        // Default 'failed' conspicuous alert banner
+        const isOfflineNow = !navigator.onLine;
+        banner.className = 'shrink-0 w-full z-40 relative bg-amber-50 border-b border-amber-300 text-amber-950 shadow-md transition-colors duration-200';
+        if (animStrip) animStrip.classList.add('hidden');
+        if (iconEl) {
+            iconEl.className = 'w-7 h-7 rounded-full bg-red-100 text-red-600 flex items-center justify-center shrink-0 animate-pulse shadow-sm';
+            iconEl.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="w-4 h-4"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" /></svg>`;
+        }
+        if (titleEl) {
+            if (isOfflineNow) {
+                titleEl.textContent = downloadOnlyPending
+                    ? 'No Internet — Latest Cloud Data Waiting to Download'
+                    : 'No Internet — Cloud Sync Paused (Saved Locally)';
+            } else {
+                titleEl.textContent = downloadOnlyPending
+                    ? 'Cloud Download Incomplete — Using Cached Data'
+                    : 'Cloud Sync Incomplete — Saved Locally Only';
+            }
+        }
+        if (countEl) {
+            countEl.textContent = `${Math.max(1, totalPending)} pending`;
+            countEl.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-600 text-white';
+        }
+        if (detailEl) {
+            const pendingSummary = pendingList.length > 0 ? `Pending: ${pendingList.slice(0, 3).join(', ')}${pendingList.length > 3 ? ` (+${pendingList.length - 3} more)` : ''}` : 'Cloud data needs sync';
+            const reasonPart = cloudSyncState.lastError ? ` (${cloudSyncState.lastError})` : '';
+            detailEl.textContent = `${pendingSummary}${reasonPart}. Will auto-retry when online.`;
+            detailEl.className = 'text-[11px] font-medium text-amber-900/90 truncate';
+        }
+        if (retryBtn) {
+            retryBtn.classList.remove('hidden');
+            retryBtn.disabled = false;
+            retryBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-extrabold bg-red-600 hover:bg-red-700 text-white shadow-sm border border-red-700 transition flex items-center gap-1.5 shrink-0 cursor-pointer animate-pulse';
+            retryBtn.innerHTML = `<span>Retry Cloud Sync</span>`;
+        }
+        banner.classList.remove('hidden');
+    }
+
+    function scheduleAutoRetryPendingCloudSync(delayMs = 800, { afterFlush = null } = {}) {
+        if (cloudSyncState.retryAutoTimer) {
+            clearTimeout(cloudSyncState.retryAutoTimer);
+        }
+        cloudSyncState.retryAutoTimer = setTimeout(async () => {
+            cloudSyncState.retryAutoTimer = null;
+            if (!navigator.onLine || !isFirebaseCloudUser() || !hasPendingCloudSyncs()) return;
+            const res = await retryPendingCloudSyncs({ trigger: 'auto', showAlertOnFailure: false });
+            if (res && res.ok && typeof afterFlush === 'function') {
+                afterFlush();
+            }
+        }, delayMs);
+    }
+
+    async function downloadMasterBaseDataFromCloud(collegeId, { reportStep = null, cloudLastUpload = '' } = {}) {
+        const cid = collegeId || getActiveCollegeId();
+        if (!cid || !window.firebase) return { ok: true, empty: true };
+
+        const { storage, ref, getDownloadURL } = window.firebase;
+        updateSyncStatus("Checking Cloud Storage...", "neutral");
+        reportStep?.("Locating latest student database on Cloud...", 25);
+
+        const storageRef = ref(storage, `colleges/${cid}/data/examBaseData.json`);
+        let url;
+        try {
+            url = await cloudOpWithNetworkGuard(
+                getDownloadURL(storageRef),
+                'locating student database on Cloud',
+                15000
+            );
+        } catch (err) {
+            if (err && (err.code === 'storage/object-not-found' || /object-not-found|does not exist/i.test(err.message || ''))) {
+                return { ok: true, empty: true };
+            }
+            throw err;
+        }
+
+        const controller = new AbortController();
+        reportStep?.("Downloading student database from Cloud...", 55);
+        const students = await cloudOpWithNetworkGuard(async () => {
+            const response = await fetch(url, { signal: controller.signal });
+            if (!response.ok) {
+                throw makeCloudSyncError(`Cloud Storage download failed (HTTP ${response.status}).`, 'CLOUD_HTTP_ERROR');
+            }
+            return await response.json();
+        }, 'downloading student database from Cloud', 45000, controller);
+
+        if (Array.isArray(students) && students.length > 0) {
+            allStudentData = students;
+            if (typeof saveExamDataIDB === 'function') {
+                await saveExamDataIDB(students, true);
+            }
+            const newHash = await calculateDataHash(students);
+            localStorage.setItem('localBaseDataHash', newHash);
+            if (cloudLastUpload) localStorage.setItem('lastUploadEvent', cloudLastUpload);
+
+            const sessions = new Set(students.map(s => {
+                const d = (s.Date || "").trim().replace(/[-/]/g, '.');
+                return `${d} | ${s.Time}`;
+            }));
+            localStorage.setItem('examAllKnownSessions', JSON.stringify(Array.from(sessions)));
+
+            // Refresh per-session local hashes so Tier 2 fetch matches freshly downloaded master DB
+            try {
+                const bySess = {};
+                students.forEach(s => {
+                    const sk = `${(s.Date || '').trim()} | ${(s.Time || '').trim()}`;
+                    if (!bySess[sk]) bySess[sk] = [];
+                    bySess[sk].push(s);
+                });
+                const updatedHashes = {};
+                for (const [sk, list] of Object.entries(bySess)) {
+                    updatedHashes[sk] = await calculateDataHash(list);
+                }
+                localStorage.setItem('examLocalSessionHashes', JSON.stringify(updatedHashes));
+            } catch (_) {}
+
+            updateSyncStatus("Synced (Storage)", "success");
+        }
+        return { ok: true, count: Array.isArray(students) ? students.length : 0 };
+    }
+
+    async function retryPendingCloudSyncs({ trigger = 'manual', showAlertOnFailure = false } = {}) {
+        if (!isFirebaseCloudUser()) return { ok: true, skipped: true };
+        if (cloudSyncState.isRetrying) return { ok: true, alreadyRunning: true };
+        if (!hasPendingCloudSyncs()) {
+            cloudSyncState.failedOnce = false;
+            renderCloudSyncTopBanner('hidden');
+            return { ok: true, empty: true };
+        }
+
+        cloudSyncState.isRetrying = true;
+        try {
+            const res = await runTrackedCloudSync({
+                forceTopBar: true,
+                autoFlushRemaining: false,
+                showAlertOnFailure: trigger === 'manual' || showAlertOnFailure,
+                direction: (hasDownloadPendingSyncs() && !hasUploadPendingSyncs()) ? 'download' : 'upload',
+                title: 'Re-syncing Pending Cloud Data...',
+                initialStep: 'Checking pending uploads & downloads...'
+            }, async (reportStep) => {
+                const sectionOrder = ['settings', 'ops', 'allocation', 'staff', 'baseData'];
+                const pendingDeleteSessions = Array.from(cloudSyncState.deleteSessions);
+                const pendingSections = Array.from(cloudSyncState.sections).sort((a, b) => {
+                    const idxA = sectionOrder.indexOf(a);
+                    const idxB = sectionOrder.indexOf(b);
+                    return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
+                });
+                const pendingSessions = Array.from(cloudSyncState.sessions.entries());
+                const pendingDlBase = Boolean(cloudSyncState.downloadBaseData);
+                const pendingDlSessions = Array.from(cloudSyncState.downloadSessions);
+                const pendingDlMeta = Boolean(cloudSyncState.downloadMetadata);
+                const totalSteps = pendingDeleteSessions.length + pendingSections.length + pendingSessions.length + (pendingDlBase ? 1 : 0) + pendingDlSessions.length + (pendingDlMeta ? 1 : 0);
+                let completedSteps = 0;
+                let downloadedAny = false;
+
+                for (const sk of pendingDeleteSessions) {
+                    completedSteps++;
+                    reportStep(`Deleting session ${sk} from Cloud (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 80));
+                    await window.cascadeDeleteSession(sk, false, { silentTracked: true, throwOnError: true, reportStep });
+                    cloudSyncState.deleteSessions.delete(sk);
+                    persistPendingCloudSyncState();
+                }
+
+                for (const sec of pendingSections) {
+                    completedSteps++;
+                    reportStep(`Uploading ${sec} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 80));
+                    await syncDataToCloud(sec, null, { silent: true, throwOnError: true, skipPrompt: sec === 'slots', reportStep });
+                    clearPendingCloudSection(sec);
+                }
+
+                for (const [sk, meta] of pendingSessions) {
+                    completedSteps++;
+                    reportStep(`Uploading session ${sk} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 85));
+                    await syncSessionToCloud(sk, Boolean(meta?.skipStaffSync), { silent: true, throwOnError: true, reportStep });
+
+                    if (meta?.publicSeating) {
+                        reportStep(`Publishing public hall seating (${sk})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 90));
+                        let allAllotments = {};
+                        let allScribeAllotments = {};
+                        try {
+                            allAllotments = JSON.parse(localStorage.getItem(ROOM_ALLOTMENT_KEY) || '{}');
+                        } catch (_) {}
+                        try {
+                            allScribeAllotments = JSON.parse(localStorage.getItem(SCRIBE_ALLOTMENT_KEY) || '{}');
+                        } catch (_) {}
+                        let sessionAllot = allAllotments[sk];
+                        if (!sessionAllot && typeof window.getRoomAllotmentIDB === 'function') {
+                            sessionAllot = await window.getRoomAllotmentIDB(sk).catch(() => null);
+                        }
+                        await publishSeatingToPublic(sk, sessionAllot || [], allScribeAllotments[sk] || {});
+                    }
+
+                    clearPendingCloudSession(sk);
+
+                    if (meta?.allotmentPending && typeof currentSessionKey !== 'undefined' && sk === currentSessionKey) {
+                        hasUnsavedAllotment = false;
+                        if (typeof updateAllotmentDisplay === 'function') updateAllotmentDisplay();
+                    }
+                }
+
+                if (pendingDlBase) {
+                    completedSteps++;
+                    reportStep(`Downloading latest student database (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 92));
+                    await downloadMasterBaseDataFromCloud(getActiveCollegeId(), { reportStep });
+                    cloudSyncState.downloadBaseData = false;
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                for (const sk of pendingDlSessions) {
+                    completedSteps++;
+                    reportStep(`Downloading session ${sk} (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 95));
+                    if (typeof window.fetchHeavyDataOnDemand === 'function') {
+                        await window.fetchHeavyDataOnDemand(sk, {
+                            silentTracked: true,
+                            throwOnError: true,
+                            forceDownload: true,
+                            reportStep
+                        });
+                    }
+                    cloudSyncState.downloadSessions.delete(sk);
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                if (pendingDlMeta) {
+                    completedSteps++;
+                    reportStep(`Refreshing Cloud sessions & configuration (${completedSteps}/${totalSteps})...`, Math.round((completedSteps / Math.max(1, totalSteps)) * 97));
+                    if (typeof window.refreshCloudStartupSync === 'function') {
+                        await window.refreshCloudStartupSync({ reportStep, throwOnError: true });
+                    } else {
+                        await syncDataFromCloud(getActiveCollegeId());
+                    }
+                    cloudSyncState.downloadMetadata = false;
+                    persistPendingCloudSyncState();
+                    downloadedAny = true;
+                }
+
+                if (downloadedAny) {
+                    if (typeof disable_edit_data_tab === 'function') disable_edit_data_tab(false);
+                    if (typeof disable_room_allotment_tab === 'function') disable_room_allotment_tab(false);
+                    if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
+                    if (typeof updateDashboard === 'function') updateDashboard();
+                    if (typeof updateAllotmentDisplay === 'function') updateAllotmentDisplay();
+                    if (typeof renderInvigilationPanel === 'function') renderInvigilationPanel();
+                }
+            });
+            return res;
+        } finally {
+            cloudSyncState.isRetrying = false;
+        }
+    }
+    window.retryPendingCloudSyncs = retryPendingCloudSyncs;
+
+    window._onAfterAppFinalizedSyncCheck = () => {
+        if (!isFirebaseCloudUser()) return;
+        if (cloudSyncState.failedOnce && hasPendingCloudSyncs()) {
+            renderCloudSyncTopBanner('failed');
+            if (!window._shownStartupSyncFailAlert) {
+                window._shownStartupSyncFailAlert = true;
+                const reason = cloudSyncState.lastError || 'Could not reach Cloud during startup.';
+                UiModal.alert(
+                    'Cloud Sync Incomplete',
+                    `⚠️ Some latest Cloud data could not finish downloading:\n${reason}\n\nYou are viewing cached local data. A top retry bar is active and will automatically download updates when connectivity returns.`
+                );
+            }
+            if (navigator.onLine && !cloudSyncState.isRetrying) {
+                scheduleAutoRetryPendingCloudSync(600);
+            }
+        }
+    };
+
+    async function runTrackedCloudSync(opts, asyncFn) {
+        if (typeof opts === 'function') {
+            asyncFn = opts;
+            opts = {};
+        }
+        opts = opts || {};
+
+        if (!isFirebaseCloudUser()) {
+            if (opts.runForLocalToo && typeof asyncFn === 'function') {
+                await asyncFn(() => {});
+            }
+            return { ok: true, skipped: true };
+        }
+
+        // Nested call inside an outer tracked batch shares the active overlay/top-bar lifecycle
+        if (cloudSyncState.activeTrackedDepth > 0) {
+            const reporter = (stepText, pct, detailText) => {
+                if (cloudSyncState.currentStepReporter) {
+                    cloudSyncState.currentStepReporter(stepText, pct, detailText);
+                }
+            };
+            const nestedRes = await asyncFn(reporter);
+            return { ok: true, nested: true, result: nestedRes };
+        }
+
+        // Serialize sequential top-level cloud sync attempts so UI animations never race
+        const prevChain = cloudSyncState.queueChain || Promise.resolve();
+        let releaseChain;
+        cloudSyncState.queueChain = new Promise(resolve => { releaseChain = resolve; });
+        await prevChain.catch(() => {});
+
+        const useTopBarMode = Boolean(cloudSyncState.failedOnce || opts.forceTopBar);
+        const isDownload = opts.direction === 'download' || Boolean(opts.isDownload);
+        cloudSyncState.activeTrackedDepth++;
+        window._isTrackedCloudSyncRunning = true;
+
+        const title = opts.title || (isDownload ? 'Downloading Latest Cloud Data...' : 'Syncing to Cloud...');
+        const detail = opts.detail || (isDownload
+            ? 'Fetching updated exam records from Cloud. Please wait.'
+            : 'Uploading your changes to Cloud. Please keep this tab open.');
+
+        const reportStep = (stepText, pct, detailText) => {
+            if (useTopBarMode) {
+                renderCloudSyncTopBanner('syncing', stepText || title);
+            } else {
+                updateCloudSyncBlurOverlay(stepText, pct, detailText);
+            }
+        };
+        cloudSyncState.currentStepReporter = reportStep;
+
+        if (useTopBarMode) {
+            renderCloudSyncTopBanner('syncing', opts.initialStep || title);
+        } else {
+            showCloudSyncBlurOverlay(title, detail, opts.initialStep || 'Connecting to Cloud...', 12);
+        }
+
+        try {
+            const res = await asyncFn(reportStep);
+            if (res && res.cancelled) {
+                if (!useTopBarMode) await hideCloudSyncBlurOverlay(false);
+                else renderCloudSyncTopBanner();
+                return { ok: true, cancelled: true };
+            }
+
+            if (Array.isArray(opts.pendingSessions)) {
+                opts.pendingSessions.forEach(ps => {
+                    const sk = typeof ps === 'string' ? ps : ps?.sessionKey;
+                    if (sk) clearPendingCloudSession(sk);
+                });
+            }
+            if (Array.isArray(opts.deleteSessions)) {
+                opts.deleteSessions.forEach(sk => {
+                    if (sk) cloudSyncState.deleteSessions.delete(sk);
+                });
+                persistPendingCloudSyncState();
+            }
+            if (Array.isArray(opts.pendingSections)) {
+                opts.pendingSections.forEach(sec => clearPendingCloudSection(sec));
+            }
+            if (opts.downloadBaseData) {
+                cloudSyncState.downloadBaseData = false;
+                persistPendingCloudSyncState();
+            }
+            if (Array.isArray(opts.downloadSessions)) {
+                opts.downloadSessions.forEach(sk => { if (sk) cloudSyncState.downloadSessions.delete(sk); });
+                persistPendingCloudSyncState();
+            }
+            if (opts.downloadMetadata) {
+                cloudSyncState.downloadMetadata = false;
+                persistPendingCloudSyncState();
+            }
+
+            if (hasPendingCloudSyncs()) {
+                if (!useTopBarMode) {
+                    await hideCloudSyncBlurOverlay(true);
+                }
+                if (opts.autoFlushRemaining !== false && navigator.onLine && !cloudSyncState.isRetrying) {
+                    scheduleAutoRetryPendingCloudSync(120);
+                } else {
+                    renderCloudSyncTopBanner('failed');
+                }
+            } else {
+                cloudSyncState.failedOnce = false;
+                cloudSyncState.lastError = '';
+                persistPendingCloudSyncState();
+                if (useTopBarMode) {
+                    renderCloudSyncTopBanner('success');
+                } else {
+                    await hideCloudSyncBlurOverlay(true);
+                }
+            }
+            return { ok: true, result: res };
+        } catch (err) {
+            console.error('Tracked Cloud Sync Failed:', err);
+            const reason = formatCloudSyncErrorReason(err);
+            const wasFirstFailure = !cloudSyncState.failedOnce;
+
+            recordPendingCloudSync({
+                sessions: opts.pendingSessions || [],
+                deleteSessions: opts.deleteSessions || [],
+                sections: opts.pendingSections || [],
+                downloadBaseData: Boolean(opts.downloadBaseData),
+                downloadSessions: opts.downloadSessions || [],
+                downloadMetadata: Boolean(opts.downloadMetadata),
+                errorReason: reason
+            });
+            cloudSyncState.failedOnce = true;
+
+            if (!useTopBarMode) {
+                await hideCloudSyncBlurOverlay(false);
+            }
+            renderCloudSyncTopBanner('failed');
+
+            if (wasFirstFailure || opts.showAlertOnFailure) {
+                await UiModal.alert(
+                    isDownload ? 'Cloud Download Failed' : 'Cloud Sync Failed',
+                    isDownload
+                        ? `⚠️ Could not download latest data from Cloud:\n${reason}\n\nCached local data remains available. A top retry bar is now visible and will automatically download the update when internet returns.`
+                        : `⚠️ Could not complete Cloud sync:\n${reason}\n\nYour changes are saved locally on this device, so your work is safe — however Cloud & Student/Invigilation portals could not be updated yet.\n\nA top retry bar is now visible and will automatically sync when internet returns.`
+                );
+            }
+            return { ok: false, error: err, reason };
+        } finally {
+            cloudSyncState.currentStepReporter = null;
+            cloudSyncState.activeTrackedDepth = Math.max(0, cloudSyncState.activeTrackedDepth - 1);
+            window._isTrackedCloudSyncRunning = cloudSyncState.activeTrackedDepth > 0;
+            if (releaseChain) releaseChain();
+        }
+    }
+    window.runTrackedCloudSync = runTrackedCloudSync;
+    window.cloudOpWithNetworkGuard = cloudOpWithNetworkGuard;
+
+    const cloudRetryBtnEl = document.getElementById('cloud-sync-top-retry-btn');
+    if (cloudRetryBtnEl && !cloudRetryBtnEl.dataset.retryBound) {
+        cloudRetryBtnEl.dataset.retryBound = '1';
+        cloudRetryBtnEl.addEventListener('click', () => {
+            retryPendingCloudSyncs({ trigger: 'manual', showAlertOnFailure: true });
+        });
+    }
+
+    async function syncSessionToCloud(sessionKey, skipStaffSync = false, options = {}) {
         // 🛡️ [LOOKUP FIX]: Removed redundant sessionKey normalization here.
         // It was breaking localStorage lookups for dash-dated sessions. 
         // Cloud-safe IDs are already handled by generateSessionId().
+        if (!sessionKey || !isFirebaseCloudUser()) {
+            return { ok: true, skipped: true };
+        }
 
-        // FIX: Use 'currentCollegeId' directly, NOT 'window.currentCollegeId'
-        if (!currentCollegeId || !navigator.onLine) return;
-        
+        if (!options.silent && cloudSyncState.activeTrackedDepth === 0) {
+            return runTrackedCloudSync({
+                title: 'Syncing Session to Cloud...',
+                detail: `Uploading changes for ${sessionKey}. Please keep this tab open.`,
+                pendingSessions: [{
+                    sessionKey,
+                    skipStaffSync: Boolean(skipStaffSync),
+                    publicSeating: Boolean(options.publicSeating),
+                    allotmentPending: Boolean(options.allotmentPending)
+                }]
+            }, async (reportStep) => {
+                await syncSessionToCloud(sessionKey, skipStaffSync, {
+                    ...options,
+                    silent: true,
+                    throwOnError: true,
+                    reportStep
+                });
+            });
+        }
+
+        if (!navigator.onLine) {
+            updateSyncStatus("Offline", "error");
+            const offlineErr = makeCloudSyncError(`No internet connection while syncing session ${sessionKey}.`, 'CLOUD_OFFLINE');
+            if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw offlineErr;
+            return { ok: false, error: offlineErr };
+        }
+
         updateSyncStatus(`Saving ${sessionKey}...`, "neutral");
+        options.reportStep?.(`Uploading session ${sessionKey}...`, 30);
 
         const { db, doc, setDoc, getDoc, deleteDoc } = window.firebase;
+        const cid = getActiveCollegeId();
         const sessionId = generateSessionId(sessionKey);
-        
+
         // 1. Gather Data for THIS Session Only from Global Memory
         const [date, time] = sessionKey.split(' | ');
-        const cleanDate = date.trim();
-        const cleanTime = time.trim();
+        const cleanDate = (date || '').trim();
+        const cleanTime = (time || '').trim();
 
         const students = allStudentData.filter(s => s.Date === cleanDate && s.Time === cleanTime);
-        
-        // Rooms (Read from LocalStorage)
+
+        // Rooms (Read from LocalStorage + IndexedDB Vault fallback for pruned 11th+ sessions)
         const allAllotments = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-        const sessionAllotment = allAllotments[sessionKey] || [];
+        let sessionAllotment = allAllotments[sessionKey];
+        if (!Array.isArray(sessionAllotment) || sessionAllotment.length === 0) {
+            const cleanTarget = sessionKey.replace(/\s/g, '');
+            const fuzzyKey = Object.keys(allAllotments).find(k => k.replace(/\s/g, '') === cleanTarget);
+            if (fuzzyKey && Array.isArray(allAllotments[fuzzyKey]) && allAllotments[fuzzyKey].length > 0) {
+                sessionAllotment = allAllotments[fuzzyKey];
+            } else if (typeof window.getRoomAllotmentIDB === 'function') {
+                const idbAllot = await window.getRoomAllotmentIDB(sessionKey).catch(() => null);
+                if (Array.isArray(idbAllot) && idbAllot.length > 0) {
+                    sessionAllotment = idbAllot;
+                }
+            }
+        }
+        if (!Array.isArray(sessionAllotment)) sessionAllotment = [];
 
         // QP Codes
         const allQPs = JSON.parse(localStorage.getItem('examQPCodes') || '{}');
@@ -2918,10 +4162,17 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         const allAbsentees = JSON.parse(localStorage.getItem('examAbsenteeList') || '{}');
         const sessionAbsentees = allAbsentees[sessionKey] || [];
 
-        // Scribes
+        // Scribes (with IndexedDB Scribe Vault fallback)
         const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-        const sessionScribes = allScribes[sessionKey] || {};
-               // Invigilator Mapping (The Missing Part!)
+        let sessionScribes = allScribes[sessionKey];
+        if ((!sessionScribes || Object.keys(sessionScribes).length === 0) && typeof window.getScribeAllotmentIDB === 'function') {
+            const idbScribes = await window.getScribeAllotmentIDB(sessionKey).catch(() => null);
+            if (idbScribes && typeof idbScribes === 'object' && Object.keys(idbScribes).length > 0) {
+                sessionScribes = idbScribes;
+            }
+        }
+        if (!sessionScribes || typeof sessionScribes !== 'object') sessionScribes = {};
+        // Invigilator Mapping (The Missing Part!)
         const allInvigMapping = JSON.parse(localStorage.getItem('examInvigilatorMapping') || '{}');
         const sessionInvigMap = allInvigMapping[sessionKey] || {};
 
@@ -2976,15 +4227,27 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         try {
             updateSyncStatus("Generating Session File...", "neutral"); 
             
-     // --- NEW WEB APP HYBRID SYNC ---
-            await setDoc(doc(db, 'colleges', currentCollegeId, 'sessions', sessionId), sessionDoc);
+     // --- NEW WEB APP HYBRID SYNC (Network-Guarded) ---
+            await cloudOpWithNetworkGuard(
+                setDoc(doc(db, 'colleges', cid, 'sessions', sessionId), sessionDoc),
+                `saving session header (${sessionKey})`,
+                20000
+            );
             
     // --- 🛡️ [GHOST CHUNK GUARD]: Clean up any existing chunks before writing new ones ---
-        const oldStudentSnap = await getDoc(doc(db, 'colleges', currentCollegeId, 'session_students', sessionId));
+        const oldStudentSnap = await cloudOpWithNetworkGuard(
+            getDoc(doc(db, 'colleges', cid, 'session_students', sessionId)),
+            `checking previous student records (${sessionKey})`,
+            20000
+        );
         if (oldStudentSnap.exists() && oldStudentSnap.data().isChunked) {
             const oldTotal = oldStudentSnap.data().totalChunks;
             for (let i = 0; i < oldTotal; i++) {
-                await deleteDoc(doc(db, 'colleges', currentCollegeId, 'session_students', `${sessionId}_chunk_${i}`));
+                await cloudOpWithNetworkGuard(
+                    deleteDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`)),
+                    `cleaning old batch ${i + 1}/${oldTotal} (${sessionKey})`,
+                    20000
+                );
             }
         }
 
@@ -2994,28 +4257,39 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             if (jsonPayload.length > chunkSize) {
                 const totalChunks = Math.ceil(jsonPayload.length / chunkSize);
                 for (let i = 0; i < totalChunks; i++) {
+                    options.reportStep?.(`Uploading student batch ${i + 1}/${totalChunks} (${sessionKey})...`, 40 + Math.round(((i + 1) / totalChunks) * 40));
                     const chunk = jsonPayload.slice(i * chunkSize, (i + 1) * chunkSize);
-                    await setDoc(doc(db, 'colleges', currentCollegeId, 'session_students', `${sessionId}_chunk_${i}`), { payload: chunk });
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, 'colleges', cid, 'session_students', `${sessionId}_chunk_${i}`), { payload: chunk }),
+                        `uploading student batch ${i + 1}/${totalChunks} (${sessionKey})`,
+                        25000
+                    );
                 }
                 // Write a meta doc to tell the loader how many chunks to expect
-                await setDoc(doc(db, 'colleges', currentCollegeId, 'session_students', sessionId), { isChunked: true, totalChunks });
+                await cloudOpWithNetworkGuard(
+                    setDoc(doc(db, 'colleges', cid, 'session_students', sessionId), { isChunked: true, totalChunks }),
+                    `saving student manifest (${sessionKey})`,
+                    20000
+                );
             } else {
-                await setDoc(doc(db, 'colleges', currentCollegeId, 'session_students', sessionId), sessionStudentsDoc);
+                await cloudOpWithNetworkGuard(
+                    setDoc(doc(db, 'colleges', cid, 'session_students', sessionId), sessionStudentsDoc),
+                    `saving session students (${sessionKey})`,
+                    25000
+                );
             }
-
-
-                     // 🚫 DELETED: Shadow Mirror to GAS
-
-
 
             // 🛡️ [V3 REMOVAL]: Removed redundant syncDataToCloud('allocation') and ('ops') 
             // that used to be here, which were causing the 1MB limit error.
             
             updateSyncStatus("Saved to Web", "success");
+            return { ok: true };
 
         } catch (e) {
             console.error("Session Sync Error:", e);
             updateSyncStatus("Save Failed", "error");
+            if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
+            return { ok: false, error: e };
         }
     }
 
@@ -3065,11 +4339,15 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
 
             const docId = `${cid}_${generateSessionId(sessionKey)}`;
 
-            // Write session seating doc to public_seating
-            await setDoc(doc(db, 'public_seating', docId), { 
-                collegeId: cid, // 🛡️ CRITICAL: Required for Firestore Rules (Team Access)
-                students: studentMap 
-            });
+            // Write session seating doc to public_seating (Network-Guarded)
+            await cloudOpWithNetworkGuard(
+                setDoc(doc(db, 'public_seating', docId), { 
+                    collegeId: cid, // 🛡️ CRITICAL: Required for Team Access
+                    students: studentMap 
+                }),
+                `publishing seating portal (${sessionKey})`,
+                20000
+            );
 
             // Update index doc so student.html can discover this session
             if (skipIndexUpdate) {
@@ -3077,7 +4355,11 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 return;
             }
             const indexRef = doc(db, 'public_seating', cid);
-            const existingSnap = await getDoc(indexRef);
+            const existingSnap = await cloudOpWithNetworkGuard(
+                getDoc(indexRef),
+                `reading seating portal index (${sessionKey})`,
+                20000
+            );
             const existingData = existingSnap.exists() ? existingSnap.data() : {};
             const existingSessions = existingData.sessions || {};
             existingSessions[sessionKey] = { docId, lastUpdated: Date.now() }; // ⏰ Add modification stamp
@@ -3108,19 +4390,23 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
             const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
             const savedLogo = localStorage.getItem(COLLEGE_LOGO_KEY) || '';
-            await setDoc(indexRef, {
-                collegeId: cid, // 🛡️ CRITICAL: Required for Firestore Rules
-                collegeName: localStorage.getItem('examCollegeName') || 'My College',
-                collegeLogo: savedLogo,
-                gateMinutes: currentGateMins,
-                sessions: existingSessions
-            });
+            await cloudOpWithNetworkGuard(
+                setDoc(indexRef, {
+                    collegeId: cid, // 🛡️ CRITICAL: Required for Team Access
+                    collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                    collegeLogo: savedLogo,
+                    gateMinutes: currentGateMins,
+                    sessions: existingSessions
+                }),
+                `updating seating portal index (${sessionKey})`,
+                20000
+            );
 
 
             console.log(`✅ Public seating published for ${sessionKey}`);
         } catch (e) {
             console.error('Public Seating Publish Error:', e);
-            if (e.message && e.message.includes('Missing or insufficient permissions')) {
+            if (e.message && (e.message.includes('Missing or insufficient permissions') || e.message.includes('row-level security'))) {
                 console.warn("Basic user: Skipping public seating publish.");
             } else {
                 throw e; // Re-throw so the UI (Save Button) knows the publish failed
@@ -3128,34 +4414,125 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
         }
     }
 
-    // 4. CLOUD UPLOAD FUNCTION (Pure V2)
-    // Removed 'heavy' default. Now requires explicit target.
-        async function syncDataToCloud(targetSection, affectedKey = null) {
-        if (!targetSection) return; // Safety check
-        if (targetSection === 'heavy') {
-            console.warn("⚠️ Ignored V1 'heavy' sync call. System is V2.");
-            return;
+    // 🛡️ PEOPLE PRESERVATION HELPERS (Shared across Slot Sync, Recalc & Restore)
+    function slotHasPeopleData(slot) {
+        if (!slot || typeof slot !== 'object') return false;
+        return (
+            (Array.isArray(slot.assigned) && slot.assigned.length > 0) ||
+            (Array.isArray(slot.unavailable) && slot.unavailable.length > 0) ||
+            (Array.isArray(slot.attendance) && slot.attendance.length > 0) ||
+            (Array.isArray(slot.exchangeRequests) && slot.exchangeRequests.length > 0) ||
+            (Array.isArray(slot.replaced) && slot.replaced.length > 0) ||
+            Boolean(slot.supervision && (slot.supervision.cs || slot.supervision.sas))
+        );
+    }
+
+    function mergeInvigilationSlotPeople(localSlot, cloudSlot) {
+        const merged = { ...(localSlot || {}) };
+        if (!cloudSlot || typeof cloudSlot !== 'object') return merged;
+
+        const lAssigned = Array.isArray(merged.assigned) ? merged.assigned : [];
+        const cAssigned = Array.isArray(cloudSlot.assigned) ? cloudSlot.assigned : [];
+        merged.assigned = [...new Set([...lAssigned, ...cAssigned])];
+
+        if (cloudSlot.assignmentMeta || merged.assignmentMeta) {
+            merged.assignmentMeta = { ...(cloudSlot.assignmentMeta || {}), ...(merged.assignmentMeta || {}) };
         }
 
-        if (!currentUser || !currentCollegeId) return;
+        const lUnav = Array.isArray(merged.unavailable) ? merged.unavailable : [];
+        const cUnav = Array.isArray(cloudSlot.unavailable) ? cloudSlot.unavailable : [];
+        const uniqueUnavEmails = [...new Set([
+            ...lUnav.map(u => typeof u === 'string' ? u : u?.email),
+            ...cUnav.map(u => typeof u === 'string' ? u : u?.email)
+        ].filter(Boolean))];
+        merged.unavailable = uniqueUnavEmails.map(email => {
+            const cObj = cUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            const lObj = lUnav.find(u => (typeof u === 'string' ? u : u?.email) === email);
+            return (typeof cObj === 'object' && cObj) || (typeof lObj === 'object' && lObj) || cObj || lObj || email;
+        });
+
+        const lAtt = Array.isArray(merged.attendance) ? merged.attendance : [];
+        const cAtt = Array.isArray(cloudSlot.attendance) ? cloudSlot.attendance : [];
+        if (lAtt.length > 0 || cAtt.length > 0) {
+            merged.attendance = [...new Set([...lAtt, ...cAtt])];
+        }
+
+        merged.exchangeRequests = [...new Set([...(merged.exchangeRequests || []), ...(cloudSlot.exchangeRequests || [])])];
+
+        if (Array.isArray(merged.replaced) || Array.isArray(cloudSlot.replaced)) {
+            const seenRep = new Set();
+            merged.replaced = [...(cloudSlot.replaced || []), ...(merged.replaced || [])].filter(item => {
+                const sig = JSON.stringify(item);
+                if (seenRep.has(sig)) return false;
+                seenRep.add(sig);
+                return true;
+            });
+        }
+
+        if (cloudSlot.supervision || merged.supervision) {
+            merged.supervision = { ...(cloudSlot.supervision || {}), ...(merged.supervision || {}) };
+        }
+        if (cloudSlot.allocationLog && !merged.allocationLog) merged.allocationLog = cloudSlot.allocationLog;
+        if (cloudSlot.isAdminLocked && merged.isAdminLocked === undefined) merged.isAdminLocked = true;
+        return merged;
+    }
+    window.slotHasPeopleData = slotHasPeopleData;
+    window.mergeInvigilationSlotPeople = mergeInvigilationSlotPeople;
+
+    // 4. CLOUD UPLOAD FUNCTION (Pure V2)
+    // Removed 'heavy' default. Now requires explicit target.
+        async function syncDataToCloud(targetSection, affectedKey = null, options = {}) {
+        if (!targetSection) return { ok: true, skipped: true }; // Safety check
+        if (targetSection === 'heavy') {
+            console.warn("⚠️ Ignored V1 'heavy' sync call. System is V2.");
+            return { ok: true, skipped: true };
+        }
+
+        if (!isFirebaseCloudUser()) return { ok: true, skipped: true };
+
+        // Track interactive standalone calls with full-screen blur (1st time) or top bar animation (subsequent retries)
+        if (!options.silent && cloudSyncState.activeTrackedDepth === 0) {
+            return runTrackedCloudSync({
+                title: 'Syncing Data to Cloud...',
+                detail: `Uploading ${targetSection} updates to Cloud. Please keep this tab open.`,
+                pendingSections: [targetSection]
+            }, async (reportStep) => {
+                let waitMs = 0;
+                while (isSyncing && waitMs < 30000) {
+                    await new Promise(r => setTimeout(r, 100));
+                    waitMs += 100;
+                }
+                return await syncDataToCloud(targetSection, affectedKey, {
+                    ...options,
+                    silent: true,
+                    throwOnError: true,
+                    reportStep
+                });
+            });
+        }
 
         // --- SMART QUEUE: If already syncing, add this section to the "Dirty" list to sync next ---
         if (isSyncing) {
             console.log(`⏳ Sync Busy. Queueing ${targetSection}...`);
             syncQueue.sections.add(targetSection);
-            return;
+            return { ok: true, queued: true };
         }
 
-
-        if (!navigator.onLine) return updateSyncStatus("Offline", "error");
-
+        if (!navigator.onLine) {
+            updateSyncStatus("Offline", "error");
+            const offlineErr = makeCloudSyncError(`No internet connection while syncing ${targetSection}.`, 'CLOUD_OFFLINE');
+            if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw offlineErr;
+            return { ok: false, error: offlineErr };
+        }
 
         isSyncing = true;
         updateSyncStatus(`Saving ${targetSection}...`, "neutral");
+        options.reportStep?.(`Syncing ${targetSection} to Cloud...`, 35);
 
         const { db, doc, setDoc } = window.firebase;
-        const cid = currentCollegeId;
+        const cid = getActiveCollegeId();
         const timestamp = new Date().toISOString();
+        let sectionFailed = false;
 
          try {
                         const get = (k) => localStorage.getItem(k);
@@ -3183,15 +4560,13 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 data.lastUpdated = timestamp;
                 
                 if (Object.keys(data).length > 1) { // Only sync if there's data beside timestamp
-                    await setDoc(doc(db, "colleges", cid, "system_data", "settings"), data, { merge: true });
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, "colleges", cid, "system_data", "settings"), data, { merge: true }),
+                        'saving settings',
+                        20000
+                    );
                 }
-
-              
-                // 🚫 DELETED: Shadow Mirror to GAS
-
-
             }
-
 
              // 2. OPERATIONS (Global Lists)
             else if (targetSection === 'ops') {
@@ -3199,10 +4574,13 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 // Global sync only handles lightweight master registry.
                 const data = buildPayload(['examAllKnownSessions']); 
                 if (Object.keys(data).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "operations"), data, { merge: true });
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, "colleges", cid, "system_data", "operations"), data, { merge: true }),
+                        'saving operations list',
+                        20000
+                    );
                 }
             }
-
 
             // 3. ALLOCATION (Scribes + Room Allotments)
             else if (targetSection === 'allocation') {
@@ -3210,60 +4588,114 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 // These are now stored authoritatively in the per-session 'sessions' collection.
                 const data = buildPayload(['examScribeList']);
                 if (Object.keys(data).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "allocation"), data, { merge: true });
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, "colleges", cid, "system_data", "allocation"), data, { merge: true }),
+                        'saving scribe registry',
+                        20000
+                    );
                 }
             }
 
-
-            // 4. STAFF (🛡️ SMART MERGE: Prevents Admin Conflict)
+            // 4. STAFF (🛡️ SMART MERGE: Respects Explicit Deletions & Prevents Stale Overwrite)
             else if (targetSection === 'staff') {
                 const localRaw = localStorage.getItem('examStaffData');
-                if (localRaw) {
+                const localMapRaw = localStorage.getItem('examInvigilatorMapping');
+                if (localRaw || localMapRaw) {
                     const { getDoc: _getDoc } = window.firebase;
-                    const cloudSnap = await _getDoc(doc(db, "colleges", cid, "system_data", "staff"));
-                    const cloudStaff = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examStaffData || '[]') : [];
-                    let mergedStaff = JSON.parse(localRaw);
+                    const cloudSnap = await cloudOpWithNetworkGuard(
+                        _getDoc(doc(db, "colleges", cid, "system_data", "staff")),
+                        'reading staff directory',
+                        20000
+                    );
+                    const cloudData = cloudSnap.exists() ? (cloudSnap.data() || {}) : {};
+                    const cloudStaff = cloudData.examStaffData ? JSON.parse(cloudData.examStaffData || '[]') : [];
+                    const cloudDeleted = Array.isArray(cloudData.deletedStaffEmails) ? cloudData.deletedStaffEmails : [];
+                    const localDeleted = (() => {
+                        try { return JSON.parse(localStorage.getItem('examDeletedStaff') || '[]'); } catch (_) { return []; }
+                    })();
+                    const deletedSet = new Set([...cloudDeleted, ...localDeleted].map(e => String(e || '').trim().toLowerCase()).filter(Boolean));
+                    try { localStorage.setItem('examDeletedStaff', JSON.stringify(Array.from(deletedSet))); } catch (_) {}
 
-                    // 🛡️ Union Merge: Trust local but don't lose cloud-only additions
+                    // Prefer authoritative Cloud staff records (preserves archived status, roles, email edits from Invigilation Portal)
+                    // while keeping any non-deleted local-only additions.
+                    const localStaff = localRaw ? JSON.parse(localRaw) : [];
+                    const byEmail = new Map();
                     cloudStaff.forEach(cs => {
-                        if (!mergedStaff.find(ls => ls.email === cs.email)) {
-                            mergedStaff.push(cs);
-                        }
+                        const em = String(cs?.email || '').trim().toLowerCase();
+                        if (!em || deletedSet.has(em)) return;
+                        byEmail.set(em, cs);
                     });
+                    localStaff.forEach(ls => {
+                        const em = String(ls?.email || '').trim().toLowerCase();
+                        if (!em || deletedSet.has(em)) return;
+                        if (!byEmail.has(em)) byEmail.set(em, ls);
+                    });
+                    const mergedStaff = Array.from(byEmail.values());
+                    if (mergedStaff.length > 0 || cloudSnap.exists()) {
+                        localStorage.setItem('examStaffData', JSON.stringify(mergedStaff));
+                    }
 
-                    localStorage.setItem('examStaffData', JSON.stringify(mergedStaff));
-                    
                     // 🛡️ SMART MERGE: Protect Invigilator Room Mappings
-                    const localMapRaw = localStorage.getItem('examInvigilatorMapping');
                     let mergedMap = localMapRaw ? JSON.parse(localMapRaw) : {};
-                    const cloudMap = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examInvigilatorMapping || '{}') : {};
-                    
-                    // Merge local into cloud (Combine keys)
+                    const cloudMap = cloudData.examInvigilatorMapping ? JSON.parse(cloudData.examInvigilatorMapping || '{}') : {};
+
                     Object.keys(cloudMap).forEach(key => {
                         if (affectedKey === "FORCE_OVERWRITE") return; // Authoritative Clear
                         if (key === affectedKey) return; // Authoritative Session Clear
-
                         if (!mergedMap[key]) mergedMap[key] = cloudMap[key];
                     });
 
-                    const data = { 
-                        examStaffData: JSON.stringify(mergedStaff),
+                    const data = {
                         examInvigilatorMapping: JSON.stringify(mergedMap),
-                        lastUpdated: timestamp 
+                        lastUpdated: timestamp
                     };
-                    await setDoc(doc(db, "colleges", cid, "system_data", "staff"), data, { merge: true });
+                    if (mergedStaff.length > 0 || localRaw) {
+                        data.examStaffData = JSON.stringify(mergedStaff);
+                    }
+                    if (deletedSet.size > 0) {
+                        data.deletedStaffEmails = Array.from(deletedSet);
+                    }
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, "colleges", cid, "system_data", "staff"), data, { merge: true }),
+                        'saving staff directory & room mappings',
+                        20000
+                    );
                 }
             }
 
-            // 5. SLOTS (🛡️ ADMIN CONFIRMED WRITE)
-            // app.js is allowed to create/update slots but ONLY with explicit Admin approval.
+            // 5. SLOTS (🛡️ SHARDED DAILY SYNC + ADMIN CONFIRMED + PEOPLE PRESERVATION)
             else if (targetSection === 'slots') {
                 const localRaw = localStorage.getItem('examInvigilationSlots');
-                if (!localRaw) return;
+                if (!localRaw) return { ok: true, skipped: true };
 
-                const { getDoc: _getDoc } = window.firebase;
-                const cloudSnap = await _getDoc(doc(db, "colleges", cid, "system_data", "slots"));
-                const cloudSlots = cloudSnap.exists() ? JSON.parse(cloudSnap.data().examInvigilationSlots || '{}') : {};
+                const { getDoc: _getDoc, getDocs: _getDocs, collection: _collection, writeBatch: _writeBatch, deleteField: _deleteField } = window.firebase;
+                const shardsColRef = _collection(db, "colleges", cid, "slots_daily");
+                const slotsMetaRef = doc(db, "colleges", cid, "system_data", "slots");
+
+                const [shardsSnap, cloudMetaSnap] = await cloudOpWithNetworkGuard(
+                    Promise.all([_getDocs(shardsColRef), _getDoc(slotsMetaRef)]),
+                    'checking cloud invigilation slots',
+                    25000
+                );
+
+                const existingShardMap = {};
+                const cloudSlots = {};
+                shardsSnap.forEach(s => {
+                    try {
+                        const parsed = JSON.parse(s.data().data || '{}');
+                        existingShardMap[s.id] = parsed;
+                        Object.assign(cloudSlots, parsed);
+                    } catch (_) {}
+                });
+
+                // Fold any unmigrated legacy system_data/slots entries not yet in slots_daily
+                const legacySlots = (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots)
+                    ? JSON.parse(cloudMetaSnap.data().examInvigilationSlots || '{}')
+                    : {};
+                Object.keys(legacySlots).forEach(k => {
+                    if (!cloudSlots[k]) cloudSlots[k] = legacySlots[k];
+                });
+
                 const localSlots = JSON.parse(localRaw);
 
                 // --- 🛡️ DIFF ANALYSIS ---
@@ -3271,88 +4703,118 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                 const changedKeys = Object.keys(localSlots).filter(k => cloudSlots[k] && JSON.stringify(localSlots[k]) !== JSON.stringify(cloudSlots[k]));
                 const deletedKeys = Object.keys(cloudSlots).filter(k => !localSlots[k]);
 
-                if (newKeys.length > 0 || changedKeys.length > 0 || deletedKeys.length > 0) {
-                    let message = `⚠️ [INVIGILATION PROTECTION] app.js is trying to sync changes:\n\n`;
-                    if (newKeys.length > 0) message += `➕ ADDING: ${newKeys.length} new sessions.\n`;
-                    if (changedKeys.length > 0) message += `📝 UPDATING: ${changedKeys.length} existing sessions.\n`;
-                    if (deletedKeys.length > 0 && affectedKey !== "FORCE_OVERWRITE") {
-                         message += `🗑️ REMOVING: ${deletedKeys.length} sessions (NOT RECOMMENDED).\n`;
+                if (!options.skipPrompt) {
+                    if (newKeys.length > 0 || changedKeys.length > 0 || deletedKeys.length > 0) {
+                        let message = `⚠️ [INVIGILATION PROTECTION] app.js is trying to sync changes:\n\n`;
+                        if (newKeys.length > 0) message += `➕ ADDING: ${newKeys.length} new sessions.\n`;
+                        if (changedKeys.length > 0) message += `📝 UPDATING: ${changedKeys.length} existing sessions.\n`;
+                        if (deletedKeys.length > 0 && affectedKey !== "FORCE_OVERWRITE") {
+                            message += `🗑️ REMOVING: ${deletedKeys.length} sessions (NOT RECOMMENDED).\n`;
+                        }
+                        message += `\nDo you want to proceed with this update to the Invigilation Database?`;
+                        if (!await UiModal.confirm('Invigilation Protection', message)) {
+                            console.warn("🛡️ Sync Cancelled by Admin to protect slots.");
+                            updateSyncStatus("Sync Cancelled", "neutral");
+                            return { ok: true, cancelled: true };
+                        }
+                    } else if (!legacySlots || Object.keys(legacySlots).length === 0) {
+                        console.log("📥 app.js: No functional changes in slots. Skipping redundant write.");
+                        return { ok: true, skipped: true };
                     }
-                    
-                    message += `\nDo you want to proceed with this update to the Invigilation Database?`;
-                    
-                    if (!await UiModal.confirm('Invigilation Protection', message)) {
-                        console.warn("🛡️ Sync Cancelled by Admin to protect slots.");
-                        updateSyncStatus("Sync Cancelled", "neutral");
-                        isSyncing = false;
-                        return;
-                    }
-                } else {
-                    // No functional changes, just a pulse or metadata update
-                    console.log("📥 app.js: No functional changes in slots. Skipping redundant write.");
-                    isSyncing = false;
-                    return;
                 }
 
-                // --- 🛡️ [PEOPLE PRESERVATION MERGE] ---
-                // Before saving, ensure that we re-attach all volunteer/unavailability data from the cloud.
-                // This prevents app.js from ever "wiping" people data during a bulk update or recalculation.
+                // --- 🛡️ [PEOPLE PRESERVATION MERGE] (Preserves Attendance, Volunteers, Unavailability, Supervision, Exchanges) ---
                 Object.keys(cloudSlots).forEach(key => {
                     const cSlot = cloudSlots[key];
                     if (localSlots[key]) {
-                        // A. Existing Slot: Preserve people data
-                        // We merge them to ensure that if app.js had a partial load, we don't lose the cloud's truth.
-                        const localAssigned = localSlots[key].assigned || [];
-                        const cloudAssigned = cSlot.assigned || [];
-                        localSlots[key].assigned = [...new Set([...localAssigned, ...cloudAssigned])];
-
-                        const localUnavail = (localSlots[key].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                        const cloudUnavail = (cSlot.unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                        const uniqueUnavail = [...new Set([...localUnavail, ...cloudUnavail])];
-                        
-                        // Re-map to objects if they were objects in the cloud (preserves reasons/timestamps)
-                        localSlots[key].unavailable = uniqueUnavail.map(email => {
-                            const cloudObj = (cSlot.unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                            const localObj = (localSlots[key].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                            return cloudObj || localObj || email;
-                        });
-
-                        localSlots[key].exchangeRequests = [...new Set([...(localSlots[key].exchangeRequests || []), ...(cSlot.exchangeRequests || [])])];
-                        if (cSlot.allocationLog && !localSlots[key].allocationLog) localSlots[key].allocationLog = cSlot.allocationLog;
+                        localSlots[key] = mergeInvigilationSlotPeople(localSlots[key], cSlot);
+                    } else if (slotHasPeopleData(cSlot)) {
+                        localSlots[key] = { ...cSlot, required: 0, studentCount: 0, isGhost: true };
                     } else {
-                        // B. Missing Slot (Ghost Preservation): 
-                        // If a session was deleted from the students list but has people, preserve the record.
-                        const hasPeople = (cSlot.assigned && cSlot.assigned.length > 0) || 
-                                          (cSlot.unavailable && cSlot.unavailable.length > 0) ||
-                                          (cSlot.exchangeRequests && cSlot.exchangeRequests.length > 0);
-                        
-                        if (hasPeople) {
-                            localSlots[key] = { ...cSlot, required: 0, studentCount: 0, isGhost: true }; 
-                        }
+                        // app.js must NEVER delete slots from slots_daily — Invigilation deletes happen in Invigilation Portal only
+                        localSlots[key] = cSlot;
                     }
                 });
 
-                // --- PROCEED WITH SECURE WRITE ---
-                const payload = { 
-                    examInvigilationSlots: JSON.stringify(localSlots),
-                    lastUpdated: window.firebase.serverTimestamp()
+                localStorage.setItem('examInvigilationSlots', JSON.stringify(localSlots));
+
+                const getSlotShardId = (key) => {
+                    try {
+                        const [dRaw] = key.split(' | ');
+                        const parts = (dRaw || '').trim().replace(/[-/]/g, '.').split('.');
+                        if (parts.length < 3) return "unknown";
+                        return (parts[0].length === 4)
+                            ? `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`
+                            : `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+                    } catch (_) { return "unknown"; }
                 };
 
-                // Merge Advance Unavailability safely
-                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
-                if (localUnavRaw) {
-                    const cloudUnav = cloudSnap.exists() ? JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}') : {};
-                    const localUnav = JSON.parse(localUnavRaw);
-                    
-                    // Simple merge: keep local but don't lose cloud data not in local
-                    Object.keys(cloudUnav).forEach(date => {
-                        if (!localUnav[date]) localUnav[date] = cloudUnav[date];
+                const nextShards = {};
+                Object.keys(localSlots).forEach(k => {
+                    const sid = getSlotShardId(k);
+                    if (!nextShards[sid]) nextShards[sid] = {};
+                    nextShards[sid][k] = localSlots[k];
+                });
+
+                const changedShardIds = Object.keys(nextShards).filter(sid => {
+                    return JSON.stringify(existingShardMap[sid] || {}) !== JSON.stringify(nextShards[sid]);
+                });
+
+                for (let i = 0; i < changedShardIds.length; i += 450) {
+                    const chunkBatch = _writeBatch(db);
+                    changedShardIds.slice(i, i + 450).forEach(sid => {
+                        const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
+                        chunkBatch.set(shardRef, {
+                            data: JSON.stringify(nextShards[sid]),
+                            lastUpdated: window.firebase.serverTimestamp()
+                        });
                     });
-                    payload.invigAdvanceUnavailability = JSON.stringify(localUnav);
+                    await cloudOpWithNetworkGuard(
+                        chunkBatch.commit(),
+                        'saving daily invigilation slots',
+                        25000
+                    );
                 }
 
-                await setDoc(doc(db, "colleges", cid, "system_data", "slots"), payload, { merge: true });
-                console.log("✅ app.js: Invigilation data updated (Admin Confirmed).");
+                // Sync Advance Unavailability safely & clean deprecated root field if present
+                const metaPayload = {};
+                let writeMeta = false;
+                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
+                if (localUnavRaw) {
+                    const cloudUnav = cloudMetaSnap.exists() ? JSON.parse(cloudMetaSnap.data().invigAdvanceUnavailability || '{}') : {};
+                    const localUnav = JSON.parse(localUnavRaw);
+                    Object.keys(cloudUnav).forEach(date => {
+                        if (!localUnav[date]) {
+                            localUnav[date] = cloudUnav[date];
+                        } else {
+                            ['FN', 'AN'].forEach(sess => {
+                                const cList = Array.isArray(cloudUnav[date][sess]) ? cloudUnav[date][sess] : [];
+                                const lList = Array.isArray(localUnav[date][sess]) ? localUnav[date][sess] : [];
+                                const lEmails = new Set(lList.map(u => typeof u === 'string' ? u : u?.email));
+                                cList.forEach(cu => {
+                                    const em = typeof cu === 'string' ? cu : cu?.email;
+                                    if (em && !lEmails.has(em)) lList.push(cu);
+                                });
+                                localUnav[date][sess] = lList;
+                            });
+                        }
+                    });
+                    metaPayload.invigAdvanceUnavailability = JSON.stringify(localUnav);
+                    writeMeta = true;
+                }
+                if (cloudMetaSnap.exists() && cloudMetaSnap.data().examInvigilationSlots !== undefined && _deleteField) {
+                    metaPayload.examInvigilationSlots = _deleteField();
+                    writeMeta = true;
+                }
+                if (writeMeta) {
+                    metaPayload.lastUpdated = window.firebase.serverTimestamp();
+                    await cloudOpWithNetworkGuard(
+                        setDoc(slotsMetaRef, metaPayload, { merge: true }),
+                        'saving invigilation metadata',
+                        20000
+                    );
+                }
+                console.log(`✅ app.js: Invigilation daily shards updated (${changedShardIds.length} shard(s)).`);
                 updateSyncStatus("Slots Updated", "success");
             }
 
@@ -3363,54 +4825,70 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
                     const storageRef = ref(storage, `colleges/${cid}/data/examBaseData.json`);
                     
                     updateSyncStatus("Uploading Master File...", "neutral");
-                    // 🛡️ DUAL-WRITE: Always upload monolithic examBaseData.json for live SCR5 compatibility
-                    await uploadString(storageRef, JSON.stringify(students), 'raw', {
-                        contentType: 'application/json'
-                    });
+                    options.reportStep?.('Uploading master student database...', 55);
+                    await cloudOpWithNetworkGuard(
+                        uploadString(storageRef, JSON.stringify(students), 'raw', {
+                            contentType: 'application/json'
+                        }),
+                        'uploading master student database',
+                        45000
+                    );
                     const ts = new Date().toISOString();
                     const newHash = await calculateDataHash(students);
                     
                     // Track global upload event and Tier 1 Master Hash
                     localStorage.setItem('localBaseDataHash', newHash);
                     localStorage.setItem('lastUploadEvent', ts);
-                    await setDoc(doc(db, "colleges", cid), {
-                        baseDataHash: newHash,
-                        lastUploadEvent: ts
-                    }, { merge: true });
+                    await cloudOpWithNetworkGuard(
+                        setDoc(doc(db, "colleges", cid), {
+                            baseDataHash: newHash,
+                            lastUploadEvent: ts
+                        }, { merge: true }),
+                        'updating master database checksum',
+                        20000
+                    );
                     
-                    console.log("📁 Master Data synced to Firebase Storage with hash:", newHash);
+                    console.log("📁 Master Data synced to Cloud Storage with hash:", newHash);
                 }
             }
 
-
-            // 🚫 DELETED: Shadow Mirror to GAS (Now Pure Firebase Chunks)
             updateSyncStatus("Saved", "success");
             
-            // ⚡ SMART DRIVE TRIGGER:
-            // Only backup if we are saving configuration or assignments (not background pulses)
-            // ⚡ SMART DRIVE TRIGGER (V3):
-            // 1. Don't backup background Master Data pulses.
-            // 2. Don't backup if the Drive engine itself is already busy (prevents loops).
             const activeSections = ['settings', 'staff', 'slots', 'allocation', 'ops'];
             const isSystemLoop = window.isDriveSyncInProgress || (targetSection === 'baseData');
             
             if (!isSystemLoop && activeSections.includes(targetSection) && typeof window.triggerReactiveDriveSync === 'function') {
                 window.triggerReactiveDriveSync();
             }
-
+            return { ok: true };
 
         } catch (e) {
-
+            sectionFailed = true;
             console.error("Sync Failed:", e);
             updateSyncStatus("Save Error", "error");
+            if (syncQueue.sections.size > 0) {
+                const queued = Array.from(syncQueue.sections);
+                syncQueue.sections.clear();
+                recordPendingCloudSync({
+                    sections: queued,
+                    errorReason: formatCloudSyncErrorReason(e)
+                });
+                cloudSyncState.failedOnce = true;
+                if (typeof renderCloudSyncTopBanner === 'function') renderCloudSyncTopBanner('failed');
+            }
+            if (options.throwOnError || cloudSyncState.activeTrackedDepth > 0) throw e;
+            return { ok: false, error: e };
     } finally {
         isSyncing = false;
-        // CHECK THE QUEUE: If something was queued while we were busy, process it now.
-        if (syncQueue.sections.size > 0) {
+        // CHECK THE QUEUE: Only continue draining queued sections when previous write succeeded
+        if (!sectionFailed && syncQueue.sections.size > 0) {
             const nextTarget = Array.from(syncQueue.sections)[0];
             syncQueue.sections.delete(nextTarget);
             console.log(`🔄 Processing Queued Sync: ${nextTarget}`);
-            await syncDataToCloud(nextTarget);
+            await syncDataToCloud(nextTarget, null, {
+                ...options,
+                silent: true
+            });
         }
     }
     }
@@ -11519,13 +12997,27 @@ async function parseCsvAndLoadData(csvText) {
 
         // Save
         jsonDataStore.innerHTML = JSON.stringify(allStudentData);
-        await saveExamDataIDB(allStudentData);
+        await saveExamDataIDB(allStudentData, false, true);
         
-        // Add this after saveExamDataIDB(allStudentData);
         const modifiedSessions = new Set();
         finalBatch.forEach(s => modifiedSessions.add(`${s.Date} | ${s.Time}`));
-        for (const sessionKey of modifiedSessions) {
-        await syncSessionToCloud(sessionKey);
+        const sessionList = Array.from(modifiedSessions);
+        if (isFirebaseCloudUser()) {
+            await runTrackedCloudSync({
+                title: 'Uploading Student Data to Cloud...',
+                detail: `Syncing master database and ${sessionList.length} session(s) to Cloud.`,
+                pendingSections: ['baseData'],
+                pendingSessions: sessionList.map(sk => ({ sessionKey: sk, skipStaffSync: false, publicSeating: false }))
+            }, async (reportStep) => {
+                reportStep('Uploading master student database...', 20);
+                await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                for (let idx = 0; idx < sessionList.length; idx++) {
+                    const sessionKey = sessionList[idx];
+                    const pct = 25 + Math.round(((idx + 1) / Math.max(1, sessionList.length)) * 70);
+                    reportStep(`Syncing session ${idx + 1}/${sessionList.length}: ${sessionKey}...`, pct);
+                    await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
+                }
+            });
         }
 
 
@@ -12743,7 +14235,7 @@ window.real_populate_qp_code_session_dropdown = function () {
     });
 
     // V89: NEW SAVE STRATEGY
-    saveQpCodesButton.addEventListener('click', () => {
+    saveQpCodesButton.addEventListener('click', async () => {
         // 🛡️ [V95]: Safety check for locked state (prevents programmatic bypass)
         if (isQPLocked) {
             if (typeof flashQPLock === 'function') flashQPLock();
@@ -12796,17 +14288,26 @@ window.real_populate_qp_code_session_dropdown = function () {
         // 6. Reorder existing DOM rows immediately upon save (non-destructive)
         rearrangeQPRowsInPlace(sessionKey);
 
-        // 7. Show success message
+        // 7. Show feedback & sync to Cloud
         qpCodeStatus.classList.remove('text-red-600');
         qpCodeStatus.classList.add('text-green-600');
-        qpCodeStatus.textContent = `QP Codes saved successfully!`;
-        setTimeout(() => {
-            if (qpCodeStatus.textContent === 'QP Codes saved successfully!') {
-                qpCodeStatus.textContent = "";
-                validateQPDuplicates();
-            }
-        }, 2000);
-           syncSessionToCloud(sessionKey); // <--- ADD THIS
+        qpCodeStatus.textContent = isFirebaseCloudUser() ? 'QP Codes saved locally — syncing...' : 'QP Codes saved successfully!';
+        const qpSyncRes = await syncSessionToCloud(sessionKey);
+        if (qpSyncRes && qpSyncRes.ok === false) {
+            qpCodeStatus.classList.remove('text-green-600');
+            qpCodeStatus.classList.add('text-amber-600');
+            qpCodeStatus.textContent = 'Saved locally (Cloud Sync Pending)';
+        } else {
+            qpCodeStatus.classList.remove('text-amber-600', 'text-red-600');
+            qpCodeStatus.classList.add('text-green-600');
+            qpCodeStatus.textContent = 'QP Codes saved successfully!';
+            setTimeout(() => {
+                if (qpCodeStatus.textContent === 'QP Codes saved successfully!') {
+                    qpCodeStatus.textContent = "";
+                    validateQPDuplicates();
+                }
+            }, 2000);
+        }
     });
 
 
@@ -12943,7 +14444,13 @@ window.real_populate_qp_code_session_dropdown = function () {
                         await batch.commit();
                         console.log("V2 and V1 data wiped successfully.");
                         
-                        // E. Sync lightweight clean metadata registries to clear calendar bubbles
+                        // E. Purge Student Portal seating docs for this college so deleted data isn't left live
+                        const { query: _query, where: _where } = window.firebase;
+                        const pubSnap = await getDocs(_query(collection(db, "public_seating"), _where("collegeId", "==", currentCollegeId)));
+                        for (const pDoc of pubSnap.docs) { await deleteDoc(pDoc.ref).catch(() => {}); }
+                        await deleteDoc(doc(db, "public_seating", currentCollegeId)).catch(() => {});
+
+                        // F. Sync lightweight clean metadata registries to clear calendar bubbles
                         if (typeof syncDataToCloud === 'function') {
                             await syncDataToCloud('baseData');
                             await syncDataToCloud('ops');
@@ -13993,7 +15500,7 @@ window.real_populate_qp_code_session_dropdown = function () {
               hasUnsavedAllotment = true;
               // 🛡️ [V3 FIX]: Trigger reliable Session-Specific sync.
               if (typeof syncSessionToCloud === 'function') {
-                  syncSessionToCloud(currentSessionKey, true).catch(e => console.warn("Background sync failed", e));
+                  syncSessionToCloud(currentSessionKey, true, { silent: true }).catch(e => console.warn("Background sync failed", e));
               }
               }
 
@@ -15932,21 +17439,26 @@ if (saveScribeBtn) {
         }
 
         // Force Sync
-        if (typeof syncSessionToCloud === 'function') {
-            try {
-                await syncSessionToCloud(sessionKey, true); // 🛡️ [STABILITY FIX]: Scribe allotment doesn't change student count
-            } catch (e) {
-                console.warn("Cloud sync failed, data kept locally:", e);
-            }
+        let scribeSyncOk = true;
+        if (isFirebaseCloudUser() && typeof runTrackedCloudSync === 'function') {
+            const syncRes = await runTrackedCloudSync({
+                title: 'Syncing Scribe Allotment to Cloud...',
+                detail: `Uploading scribe seating for ${sessionKey}. Please wait.`,
+                pendingSessions: [{ sessionKey, skipStaffSync: true, publicSeating: false }]
+            }, async (reportStep) => {
+                reportStep(`Uploading scribe allotment (${sessionKey})...`, 50);
+                await syncSessionToCloud(sessionKey, true, { silent: true, throwOnError: true, reportStep });
+            });
+            scribeSyncOk = Boolean(syncRes && syncRes.ok);
         }
 
         hasUnsavedScribes = false;
         
         // UI Feedback
         const status = document.getElementById('scribe-save-status');
-        if(status) {
-            status.textContent = "✅ Scribe allotment saved!";
-            setTimeout(() => { if(status) status.textContent = ""; }, 3000);
+        if (status) {
+            status.textContent = scribeSyncOk ? "✅ Scribe allotment saved!" : "⚠️ Saved locally (Cloud Sync Pending)";
+            setTimeout(() => { if (status) status.textContent = ""; }, 3000);
         }
         
         saveScribeBtn.disabled = false;
@@ -15987,6 +17499,12 @@ if (saveScribeBtn) {
 
         if (saveRoomAllotmentButton) {
         saveRoomAllotmentButton.addEventListener('click', async () => {
+            if (window._autoSaveAllotmentTimer) {
+                clearTimeout(window._autoSaveAllotmentTimer);
+                window._autoSaveAllotmentTimer = null;
+            }
+            if (window._isSavingAllotmentInFlight) return;
+            window._isSavingAllotmentInFlight = true;
             try { // 🛡️ GLOBAL GUARD: Prevents silent UI freeze on error
                 if (!currentSessionKey) return;
 
@@ -16001,19 +17519,43 @@ if (saveScribeBtn) {
                 localStorage.setItem(ROOM_ALLOTMENT_KEY, JSON.stringify(allAllotments));
                 localStorage.setItem(SCRIBE_ALLOTMENT_KEY, JSON.stringify(allScribeAllotments));
 
-                // 3. Sync to Cloud
-                if (currentCollegeId && typeof syncDataToCloud === 'function') {
-                    await syncSessionToCloud(currentSessionKey, true);
+                // 3. Cloud Sync + Public Portal Publish (Cloud Users Only)
+                if (isFirebaseCloudUser()) {
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Syncing Room Allotment to Cloud...',
+                        detail: 'Uploading room seating and publishing Student Portal. Please keep this tab open.',
+                        pendingSessions: [{
+                            sessionKey: currentSessionKey,
+                            skipStaffSync: true,
+                            publicSeating: true,
+                            allotmentPending: true
+                        }]
+                    }, async (reportStep) => {
+                        reportStep('Syncing room allotment & session data...', 35);
+                        await syncSessionToCloud(currentSessionKey, true, {
+                            silent: true,
+                            throwOnError: true,
+                            reportStep
+                        });
+                        reportStep('Publishing seating to Student Portal...', 75);
+                        await publishSeatingToPublic(currentSessionKey, currentSessionAllotment, currentScribeAllotment);
+                    });
+
+                    if (syncRes && syncRes.ok) {
+                        hasUnsavedAllotment = false;
+                        roomAllotmentStatus.textContent = 'Allotment Saved & Synced to Cloud!';
+                        setTimeout(() => { if (roomAllotmentStatus.textContent === 'Allotment Saved & Synced to Cloud!') roomAllotmentStatus.textContent = ''; }, 2500);
+                    } else {
+                        // Keep dirty flag true so button does NOT misleadingly read "Synced to Cloud"
+                        hasUnsavedAllotment = true;
+                        roomAllotmentStatus.textContent = 'Saved Locally (Cloud Sync Pending)';
+                    }
+                    updateAllotmentDisplay();
+                    return;
                 }
 
-                // 3b. 🚀 Publish Seating to Public Portal
-                if (currentCollegeId) {
-                    await publishSeatingToPublic(currentSessionKey, currentSessionAllotment, currentScribeAllotment);
-                }
-
-                // 4. Reset Dirty Flag
+                // 4. Local / Non-Cloud User Fast Save
                 hasUnsavedAllotment = false;
-
 
                 // 5. UI Feedback
                 roomAllotmentStatus.textContent = 'Allotment Saved Successfully!';
@@ -16025,6 +17567,8 @@ if (saveScribeBtn) {
                 console.error("Critical Save Error:", err);
                 await UiModal.alert("🛑 SAVE FAILED: Please check your internet connection.");
                 roomAllotmentStatus.textContent = 'Error: Save Failed';
+            } finally {
+                window._isSavingAllotmentInFlight = false;
             }
         });
     }
@@ -17370,15 +18914,29 @@ window.real_disable_all_report_buttons = function (disabled) {
           
             // 3. Update the global variable and IDB
             allStudentData = updatedAllStudentData;
-            await saveExamDataIDB(allStudentData);
-            
+            await saveExamDataIDB(allStudentData, false, true);
 
+            let editSyncOk = true;
+            if (isFirebaseCloudUser()) {
+                const syncRes = await runTrackedCloudSync({
+                    title: 'Syncing Edited Data to Cloud...',
+                    detail: 'Uploading updated student records and session to Cloud.',
+                    pendingSections: ['baseData'],
+                    pendingSessions: currentEditSession ? [{ sessionKey: currentEditSession, skipStaffSync: false }] : []
+                }, async (reportStep) => {
+                    reportStep('Uploading master student database...', 35);
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                    if (currentEditSession) {
+                        reportStep(`Syncing session ${currentEditSession}...`, 75);
+                        await syncSessionToCloud(currentEditSession, false, { silent: true, throwOnError: true, reportStep });
+                    }
+                });
+                editSyncOk = Boolean(syncRes && syncRes.ok);
+            }
 
-
-            editDataStatus.textContent = 'All changes saved successfully!';
+            editDataStatus.textContent = editSyncOk ? 'All changes saved successfully!' : 'Saved locally (Cloud Sync Pending)';
             setUnsavedChanges(false);
-            setTimeout(() => { editDataStatus.textContent = ''; }, 3000);
-            if (typeof syncDataToCloud === 'function') syncSessionToCloud(currentEditSession);
+            setTimeout(() => { if (editDataStatus.textContent === 'All changes saved successfully!') editDataStatus.textContent = ''; }, 3000);
 
             // 4. Reload other parts of the app
             jsonDataStore.innerHTML = JSON.stringify(allStudentData);
@@ -17752,28 +19310,44 @@ Are you sure you want to update these records?
                 }
 
                 // 8. Authoritative Cloud Sync
-                // A. Upload base student database to Firebase Storage
-                if (typeof syncDataToCloud === 'function') {
-                    await syncDataToCloud('baseData');
-                }
-
-                // B. Sync modular sessions (Firestore)
-                if (typeof syncSessionToCloud === 'function') {
+                let bulkSyncOk = true;
+                if (isFirebaseCloudUser()) {
                     const remainingInOld = allStudentData.some(s => s.Date === oldDate && s.Time === oldTime);
-                    if (!remainingInOld && typeof deleteSessionFromCloud === 'function') {
-                        await deleteSessionFromCloud(oldSessionKey);
-                    } else {
-                        await syncSessionToCloud(oldSessionKey);
-                    }
-                    if (isRescheduled && oldSessionKey !== newSessionKey) {
-                        await syncSessionToCloud(newSessionKey);
-                    }
+                    const pendingSess = [];
+                    const delSess = [];
+                    if (remainingInOld) pendingSess.push({ sessionKey: oldSessionKey, skipStaffSync: false });
+                    else delSess.push(oldSessionKey);
+                    if (isRescheduled && oldSessionKey !== newSessionKey) pendingSess.push({ sessionKey: newSessionKey, skipStaffSync: false });
+
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Syncing Student Updates to Cloud...',
+                        detail: 'Uploading updated student database and session data to Cloud.',
+                        pendingSections: ['baseData'],
+                        pendingSessions: pendingSess,
+                        deleteSessions: delSess
+                    }, async (reportStep) => {
+                        reportStep('Uploading master student database...', 35);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                        if (!remainingInOld && typeof deleteSessionFromCloud === 'function') {
+                            reportStep(`Cleaning removed session ${oldSessionKey}...`, 65);
+                            await deleteSessionFromCloud(oldSessionKey, false, { silentTracked: true, throwOnError: true, reportStep });
+                        } else {
+                            reportStep(`Syncing session ${oldSessionKey}...`, 65);
+                            await syncSessionToCloud(oldSessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                        if (isRescheduled && oldSessionKey !== newSessionKey) {
+                            reportStep(`Syncing target session ${newSessionKey}...`, 85);
+                            await syncSessionToCloud(newSessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                    });
+                    bulkSyncOk = Boolean(syncRes && syncRes.ok);
                 }
 
-                await UiModal.alert(`✅ Successfully updated ${updateCount} students! Changes saved and synced.`);
-
-                // Reload to refresh all views, dropdowns, and sessions
-                window.location.reload();
+                if (bulkSyncOk) {
+                    await UiModal.alert(`✅ Successfully updated ${updateCount} students! Changes saved and synced.`);
+                    // Reload to refresh all views, dropdowns, and sessions
+                    window.location.reload();
+                }
             }
         });
     }
@@ -18815,19 +20389,26 @@ Are you sure?
                     await saveExamDataIDB(allStudentData, true); // true = skip redundant baseData auto-sync here as we await it next
                 }
 
-                await UiModal.alert(`Deep Deleted ${studentsToDelete.length} records from all modules.\nThe page will now reload.`);
+                let deepDeleteSyncOk = true;
+                if (isFirebaseCloudUser()) {
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Syncing Deletion to Cloud...',
+                        detail: 'Updating session records and master database in Cloud.',
+                        pendingSections: ['baseData'],
+                        pendingSessions: [{ sessionKey: sessionVal, skipStaffSync: false }]
+                    }, async (reportStep) => {
+                        reportStep(`Updating session ${sessionVal}...`, 35);
+                        await syncSessionToCloud(sessionVal, false, { silent: true, throwOnError: true, reportStep });
+                        reportStep('Uploading master student database...', 75);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                    });
+                    deepDeleteSyncOk = Boolean(syncRes && syncRes.ok);
+                }
 
-                // MODULAR SYNC (V2)
-                if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(sessionVal);
+                if (deepDeleteSyncOk) {
+                    await UiModal.alert(`Deep Deleted ${studentsToDelete.length} records from all modules.\nThe page will now reload.`);
+                    window.location.reload();
                 }
-                
-                // Authoritatively upload the modified Master Student Database (Firebase Storage)
-                if (typeof syncDataToCloud === 'function') {
-                    await syncDataToCloud('baseData');
-                }
-                
-                window.location.reload();
             }
         });
     }
@@ -20391,16 +21972,16 @@ window.handlePythonExtraction = async function (jsonString) {
             if (typeof saveExamDataIDB === 'function') await saveExamDataIDB([]);
             if (typeof window.clearAllRoomAllotmentsIDB === 'function') await window.clearAllRoomAllotmentsIDB();
 
-            // --- B. CLOUD WIPE (Firebase) ---
+            // --- B. CLOUD WIPE (Cloud) ---
             if (currentCollegeId) {
                 const batch = writeBatch(db);
                 const mainRef = doc(db, "colleges", currentCollegeId);
                 const cid = currentCollegeId;
 
+                // In FULL nuke, preserve staff directory & duty history inside system_data/staff (matches "Invigilation Module & Staff data are SAFE")
                 const collectionsToDelete = ['operations', 'allocation'];
                 if (mode === 'FULL') {
                     collectionsToDelete.push('settings');
-                    collectionsToDelete.push('staff');
                 }
 
                 collectionsToDelete.forEach(type => {
@@ -20408,12 +21989,19 @@ window.handlePythonExtraction = async function (jsonString) {
                 });
 
                 const nukeTs = new Date().toISOString();
+                const { deleteField: _deleteField, storage: _storage, ref: _ref, deleteObject: _deleteObject, query: _query, where: _where } = window.firebase;
                 const updatePayload = {
                     lastUpdated: nukeTs,
                     lastWipeEvent: nukeTs
                 };
+                if (_deleteField) {
+                    updatePayload.baseDataHash = _deleteField();
+                    updatePayload.lastUploadEvent = _deleteField();
+                }
                 localStorage.setItem('lastWipeEvent', nukeTs);
                 localStorage.setItem('lastUpdated', nukeTs);
+                localStorage.removeItem('localBaseDataHash');
+                localStorage.removeItem('lastUploadEvent');
 
                 keysToWipe.forEach(key => {
                     if (key === 'examCollegeName') updatePayload[key] = "University of Calicut";
@@ -20423,6 +22011,8 @@ window.handlePythonExtraction = async function (jsonString) {
                 });
 
                 batch.update(mainRef, updatePayload);
+                // Clear only room-to-invigilator mappings on system_data/staff; leave examStaffData intact
+                batch.set(doc(db, "colleges", cid, "system_data", "staff"), { examInvigilatorMapping: '{}' }, { merge: true });
 
                 const statusEl = document.getElementById('nuke-executing-status');
                 if (statusEl) statusEl.textContent = "Vaporizing live session databases...";
@@ -20435,6 +22025,16 @@ window.handlePythonExtraction = async function (jsonString) {
 
                 const stuSnap = await getDocs(studentsColRef);
                 for (const stuDoc of stuSnap.docs) { await deleteDoc(stuDoc.ref); }
+
+                const pubSnap = await getDocs(_query(collection(db, "public_seating"), _where("collegeId", "==", currentCollegeId)));
+                for (const pDoc of pubSnap.docs) { await deleteDoc(pDoc.ref).catch(() => {}); }
+                await deleteDoc(doc(db, "public_seating", currentCollegeId)).catch(() => {});
+
+                if (_storage && _ref && _deleteObject) {
+                    try {
+                        await _deleteObject(_ref(_storage, `colleges/${cid}/data/examBaseData.json`));
+                    } catch (_) {}
+                }
 
                 await batch.commit();
             }
@@ -21287,103 +22887,140 @@ window.handlePythonExtraction = async function (jsonString) {
         let knownRegistry = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
         const knownSet = new Set(knownRegistry);
         let restoredStudentsCount = 0;
+        let restoreSyncOk = true;
+        const hasCloudArchiveDownload = selectedKeys.some(sk => {
+            const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sk);
+            return Boolean(orphan && orphan.cloudPath);
+        });
 
-        for (const sessionKey of selectedKeys) {
-            const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sessionKey);
-            if (!orphan) continue;
+        const executeRestoreSteps = async (reportStep = null) => {
+            for (let idx = 0; idx < selectedKeys.length; idx++) {
+                const sessionKey = selectedKeys[idx];
+                const orphan = (window._cachedOrphanSessions || []).find(o => o.sessionKey === sessionKey);
+                if (!orphan) continue;
 
-            const datePart = orphan.date;
-            const timePart = orphan.time;
+                const datePart = orphan.date;
+                const timePart = orphan.time;
 
-            if (orphan.cloudPath && window.firebase && window.firebase.storage) {
-                try {
+                if (orphan.cloudPath && window.firebase && window.firebase.storage) {
+                    reportStep?.(`Downloading cloud archive (${idx + 1}/${selectedKeys.length}): ${sessionKey}...`, 20 + Math.round(((idx + 1) / Math.max(1, selectedKeys.length)) * 35));
                     const { storage, ref, getDownloadURL } = window.firebase;
                     const fileRef = ref(storage, orphan.cloudPath);
-                    const url = await getDownloadURL(fileRef);
-                    const res = await fetch(url);
-                    if (res.ok) {
-                        const pkg = await res.json();
-                        const students = Array.isArray(pkg) ? pkg : (pkg.students || []);
-                        for (const s of students) {
-                            const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
-                            if (reg) {
-                                currentStudents.push({
-                                    'Date': s.Date || datePart,
-                                    'Time': s.Time || timePart,
-                                    'Course': s.Course || '',
-                                    'Register Number': reg,
-                                    'Name': s.Name || '',
-                                    'Stream': s.Stream || 'Regular',
-                                    'Exam Name': s['Exam Name'] || 'University Examination',
-                                    'Source File': 'Explicitly Restored from Cloud Vault'
-                                });
-                                restoredStudentsCount++;
-                            }
-                        }
-                        if (pkg.roomAllotment) {
-                            const fullAllotments = (typeof window.getFullRoomAllotments === 'function') 
-                                ? await window.getFullRoomAllotments() 
-                                : JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                            Object.assign(fullAllotments, pkg.roomAllotment);
-                            if (typeof window.setRoomAllotmentIDB === 'function') {
-                                for (const [sk, rms] of Object.entries(pkg.roomAllotment)) {
-                                    await window.setRoomAllotmentIDB(sk, rms);
-                                }
-                            }
-                            localStorage.setItem('examRoomAllotment', JSON.stringify(fullAllotments));
-                        }
-                    }
-                } catch(err) {
-                    console.error("Cloud restore failed for", sessionKey, err);
-                }
-            } else {
-                (orphan.rooms || []).forEach(r => {
-                    (r.students || []).forEach(s => {
+                    const url = await (window.cloudOpWithNetworkGuard
+                        ? window.cloudOpWithNetworkGuard(getDownloadURL(fileRef), `locating archive (${sessionKey})`, 15000)
+                        : getDownloadURL(fileRef));
+                    const controller = new AbortController();
+                    const pkg = await (window.cloudOpWithNetworkGuard
+                        ? window.cloudOpWithNetworkGuard(async () => {
+                            const r = await fetch(url, { signal: controller.signal });
+                            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                            return await r.json();
+                        }, `downloading archive (${sessionKey})`, 45000, controller)
+                        : fetch(url).then(r => r.json()));
+
+                    const students = Array.isArray(pkg) ? pkg : (pkg.students || []);
+                    for (const s of students) {
                         const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
-                        const course = (s.Course || '').trim();
                         if (reg) {
                             currentStudents.push({
-                                'Date': datePart,
-                                'Time': timePart,
-                                'Course': course,
+                                'Date': s.Date || datePart,
+                                'Time': s.Time || timePart,
+                                'Course': s.Course || '',
                                 'Register Number': reg,
                                 'Name': s.Name || '',
-                                'Stream': s.Stream || r.stream || 'Regular',
-                                'Exam Name': s['Exam Name'] || s.examName || 'University Examination',
-                                'Source File': 'Explicitly Restored from Vault'
+                                'Stream': s.Stream || 'Regular',
+                                'Exam Name': s['Exam Name'] || 'University Examination',
+                                'Source File': 'Explicitly Restored from Cloud Vault'
                             });
                             restoredStudentsCount++;
                         }
+                    }
+                    if (pkg.roomAllotment) {
+                        const fullAllotments = (typeof window.getFullRoomAllotments === 'function') 
+                            ? await window.getFullRoomAllotments() 
+                            : JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                        Object.assign(fullAllotments, pkg.roomAllotment);
+                        if (typeof window.setRoomAllotmentIDB === 'function') {
+                            for (const [sk, rms] of Object.entries(pkg.roomAllotment)) {
+                                await window.setRoomAllotmentIDB(sk, rms);
+                            }
+                        }
+                        localStorage.setItem('examRoomAllotment', JSON.stringify(fullAllotments));
+                    }
+                } else {
+                    (orphan.rooms || []).forEach(r => {
+                        (r.students || []).forEach(s => {
+                            const reg = (typeof getRegNo === 'function' ? getRegNo(s) : (s['Register Number'] || s.RegisterNo || '')).trim();
+                            const course = (s.Course || '').trim();
+                            if (reg) {
+                                currentStudents.push({
+                                    'Date': datePart,
+                                    'Time': timePart,
+                                    'Course': course,
+                                    'Register Number': reg,
+                                    'Name': s.Name || '',
+                                    'Stream': s.Stream || r.stream || 'Regular',
+                                    'Exam Name': s['Exam Name'] || s.examName || 'University Examination',
+                                    'Source File': 'Explicitly Restored from Vault'
+                                });
+                                restoredStudentsCount++;
+                            }
+                        });
                     });
-                });
+                }
+
+                if (!knownSet.has(sessionKey)) {
+                    knownSet.add(sessionKey);
+                    knownRegistry.push(sessionKey);
+                }
             }
 
-            if (!knownSet.has(sessionKey)) {
-                knownSet.add(sessionKey);
-                knownRegistry.push(sessionKey);
+            await saveExamDataIDB(currentStudents, true);
+            localStorage.setItem('examAllKnownSessions', JSON.stringify(knownRegistry));
+            allStudentData = currentStudents;
+
+            if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
+            if (typeof updateDashboard === 'function') updateDashboard();
+
+            for (let idx = 0; idx < selectedKeys.length; idx++) {
+                const sk = selectedKeys[idx];
+                if (typeof window.syncSessionToCloud === 'function') {
+                    reportStep?.(`Syncing restored session ${idx + 1}/${selectedKeys.length}: ${sk}...`, 60 + Math.round(((idx + 1) / Math.max(1, selectedKeys.length)) * 25));
+                    await window.syncSessionToCloud(sk, false, { silent: true, throwOnError: true, reportStep });
+                }
+            }
+            if (typeof window.syncDataToCloud === 'function') {
+                reportStep?.('Updating master student database on Cloud...', 92);
+                await window.syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+            }
+        };
+
+        if (window.isFirebaseCloudUser && window.isFirebaseCloudUser() && typeof window.runTrackedCloudSync === 'function') {
+            const syncRes = await window.runTrackedCloudSync({
+                title: hasCloudArchiveDownload ? 'Restoring & Syncing Cloud Archive...' : 'Syncing Restored Sessions to Cloud...',
+                detail: `Processing ${selectedKeys.length} archived session(s) with Cloud.`,
+                direction: hasCloudArchiveDownload ? 'download' : 'upload',
+                pendingSections: ['baseData'],
+                pendingSessions: selectedKeys.map(sk => ({ sessionKey: sk, skipStaffSync: false }))
+            }, executeRestoreSteps);
+            restoreSyncOk = Boolean(syncRes && syncRes.ok);
+        } else {
+            try {
+                await executeRestoreSteps(null);
+            } catch (err) {
+                console.error("Cloud restore failed:", err);
             }
         }
 
-        await saveExamDataIDB(currentStudents, true);
-        localStorage.setItem('examAllKnownSessions', JSON.stringify(knownRegistry));
-        allStudentData = currentStudents;
-
-        if (typeof populateAllExamDropdowns === 'function') populateAllExamDropdowns();
-        if (typeof updateDashboard === 'function') updateDashboard();
-
-        for (const sk of selectedKeys) {
-            if (typeof window.syncSessionToCloud === 'function') {
-                await window.syncSessionToCloud(sk).catch(() => {});
-            }
-        }
-        if (typeof window.syncDataToCloud === 'function') {
-            await window.syncDataToCloud('baseData').catch(() => {});
-        }
         if (typeof window.triggerDriveAutoSync === 'function') {
             try { window.triggerDriveAutoSync(); } catch(_) {}
         }
 
-        await UiModal.alert("Restoration Complete", `✅ Successfully restored ${selectedKeys.length} session(s) (${restoredStudentsCount} candidates) into active records.`);
+        if (restoreSyncOk) {
+            await UiModal.alert("Restoration Complete", `✅ Successfully restored ${selectedKeys.length} session(s) (${restoredStudentsCount} candidates) into active records.`);
+        } else {
+            await UiModal.alert("Restored Locally (Cloud Sync Pending)", `✅ Restored ${selectedKeys.length} session(s) (${restoredStudentsCount} candidates) locally.\n\n⚠️ Cloud upload was interrupted — use the top Retry Cloud Sync banner once online.`);
+        }
         await window.renderActiveSessionsTable();
         await window.renderOrphanSessionsTable();
         await window.checkOrphanedSessionsBadge();
@@ -22658,7 +24295,7 @@ function updateSessionOpsLockUI() {
                 }
 
                 // 2. Persist updated students to IndexedDB & LocalStorage
-                await saveExamDataIDB(allStudentData);
+                await saveExamDataIDB(allStudentData, false, true);
 
                 // 3. Check remaining students in old session
                 const remainingInOldSession = allStudentData.filter(s => {
@@ -22770,29 +24407,47 @@ function updateSessionOpsLockUI() {
                         console.warn("Registry update error:", regErr);
                     }
 
-                    // 4e. Sync invigilation slots if available
-                    if (typeof window.syncSlotsToCloud === 'function') {
-                        try {
-                            await window.syncSlotsToCloud("FORCE_OVERWRITE");
-                        } catch (slotErr) {
-                            console.warn("Slot sync failed:", slotErr);
+                    // 4e. Cloud slot sync happens inside tracked batch below
+                }
+
+                // 5. Cloud Sync (Tracked — never reloads away from failed retry banner)
+                let reschedSyncOk = true;
+                if (isFirebaseCloudUser()) {
+                    const slotsChangedInReschedule = Boolean(isRescheduled && JSON.parse(localStorage.getItem('examInvigilationSlots') || '{}')[newSessionKey]);
+                    const pendingSess = [{ sessionKey: newSessionKey, skipStaffSync: false }];
+                    if (remainingInOldSession > 0) pendingSess.unshift({ sessionKey: currentSession, skipStaffSync: false });
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Syncing Rescheduled Session to Cloud...',
+                        detail: `Syncing ${studentCount} rescheduled records and master database to Cloud.`,
+                        pendingSections: slotsChangedInReschedule ? ['baseData', 'slots'] : ['baseData'],
+                        pendingSessions: pendingSess,
+                        deleteSessions: remainingInOldSession === 0 ? [currentSession] : []
+                    }, async (reportStep) => {
+                        reportStep('Uploading master student database...', 20);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                        if (remainingInOldSession === 0 && typeof deleteSessionFromCloud === 'function') {
+                            reportStep(`Removing empty old session ${currentSession}...`, 45);
+                            await deleteSessionFromCloud(currentSession, false, { silentTracked: true, throwOnError: true, reportStep });
+                        } else if (typeof syncSessionToCloud === 'function') {
+                            reportStep(`Updating old session ${currentSession}...`, 45);
+                            await syncSessionToCloud(currentSession, false, { silent: true, throwOnError: true, reportStep });
                         }
-                    }
+                        if (typeof syncSessionToCloud === 'function') {
+                            reportStep(`Uploading rescheduled session ${newSessionKey}...`, 75);
+                            await syncSessionToCloud(newSessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                        if (slotsChangedInReschedule) {
+                            reportStep('Updating daily invigilation slot shards...', 92);
+                            await syncDataToCloud('slots', "FORCE_OVERWRITE", { silent: true, throwOnError: true, skipPrompt: true, reportStep });
+                        }
+                    });
+                    reschedSyncOk = Boolean(syncRes && syncRes.ok);
                 }
 
-                await UiModal.alert(`✅ Successfully Rescheduled ${studentCount} records to ${newSessionKey}.\nSyncing to Cloud...`);
-
-                // 5. Cloud Sync
-                if (remainingInOldSession === 0 && typeof deleteSessionFromCloud === 'function') {
-                    await deleteSessionFromCloud(currentSession);
-                } else if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(currentSession);
+                if (reschedSyncOk) {
+                    await UiModal.alert(`✅ Successfully Rescheduled ${studentCount} records to ${newSessionKey}.`);
+                    window.location.reload();
                 }
-                if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(newSessionKey);
-                }
-
-                window.location.reload();
 
             } catch (e) {
                 console.error(e);
@@ -22825,7 +24480,7 @@ function updateSessionOpsLockUI() {
             try {
                 // 1. Delete Students
                 allStudentData = allStudentData.filter(s => !(s.Date === oldDate && s.Time === oldTime));
-                await saveExamDataIDB(allStudentData);
+                await saveExamDataIDB(allStudentData, false, true);
 
 
                 // 2. Helper to Delete Key
@@ -22854,7 +24509,7 @@ function updateSessionOpsLockUI() {
                     }
                 };
 
-                // 3. Delete Associated Data
+                // 3. Delete Associated Data (NEVER wipe examInvigilationSlots — invigilation attendance/volunteers stay protected)
                 await deleteKeyInStorage('examRoomAllotment');
                 if (typeof window.deleteRoomAllotmentIDB === 'function') {
                     await window.deleteRoomAllotmentIDB(currentSession);
@@ -22864,27 +24519,30 @@ function updateSessionOpsLockUI() {
                 await deleteKeyInStorage('examInvigilatorMapping');
                 await deleteKeyInStorage('examQPCodes');
                 await deleteKeyInStorage('examHistoricalMeta');
-                await deleteKeyInStorage('examInvigilationSlots');
 
-                // Register tombstone
-                try {
-                    const tombstones = JSON.parse(localStorage.getItem('examDeletedSessions') || '{}');
-                    tombstones[currentSession] = { deletedAt: Date.now(), reason: 'session_delete' };
-                    localStorage.setItem('examDeletedSessions', JSON.stringify(tombstones));
-                } catch(e) {}
+                // MODULAR SYNC (V2): Authoritative Cloud & Student Portal Purge
+                let delSyncOk = true;
+                if (isFirebaseCloudUser()) {
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Deleting Session from Cloud...',
+                        detail: `Removing ${currentSession} from Cloud & Student Portal and updating master database.`,
+                        pendingSections: ['baseData'],
+                        deleteSessions: [currentSession]
+                    }, async (reportStep) => {
+                        reportStep(`Removing session ${currentSession} from Cloud & Portal...`, 40);
+                        await deleteSessionFromCloud(currentSession, false, { silentTracked: true, throwOnError: true, reportStep });
+                        reportStep('Uploading master student database...', 80);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                    });
+                    delSyncOk = Boolean(syncRes && syncRes.ok);
+                } else {
+                    await deleteSessionFromCloud(currentSession, false);
+                }
 
-                // Remove from Master Known Sessions Registry
-                let knownSess = JSON.parse(localStorage.getItem('examAllKnownSessions') || '[]');
-                knownSess = knownSess.filter(k => k !== currentSession);
-                localStorage.setItem('examAllKnownSessions', JSON.stringify(knownSess));
-
-                await UiModal.alert(`✅ Deleted ${targets.length} records and cleaned up all session data.`);
-
-                // MODULAR SYNC (V2)
-                // This pushes an empty update to the old ID, effectively clearing it in the cloud
-                await syncSessionToCloud(currentSession);
-                
-                window.location.reload();
+                if (delSyncOk) {
+                    await UiModal.alert(`✅ Deleted ${targets.length} records and cleaned up all session data.`);
+                    window.location.reload();
+                }
 
             } catch (e) {
                 console.error(e);
@@ -26110,7 +27768,7 @@ window.toggleAllArchiveCheckboxes = function(check) {
             allMappings[sessionKey] = sessionMapping;
             localStorage.setItem('examInvigilatorMapping', JSON.stringify(allMappings));
             if (typeof syncDataToCloud === 'function') {
-                syncDataToCloud('staff', sessionKey).catch(e => console.log(e));
+                syncDataToCloud('staff', sessionKey, { silent: true }).catch(e => console.log(e));
             }
         }
     };
@@ -26705,17 +28363,27 @@ const allRooms = Object.values(roomDataMap);
 
         // Sync (Added Slots and Session Mapping Sync)
         if (typeof syncDataToCloud === 'function') {
-            await syncDataToCloud('staff', sessionKey); // FIX: Ensure mapping changes stick
-            
-            // 🛡️ [AUDIT FIX]: Removed redundant 'slots' sync here. 
-            // Room allotment mapping is already handled by 'staff' and 'session' syncs.
-            // Touching 'slots' here triggers unnecessary Admin Confirmation warnings.
-            
-            // Sync the specific room-to-person mapping (Crucial for other PCs)
-            if (typeof syncSessionToCloud === 'function') {
-                // ⚡ [SPEED FIX]: Skip heavy staff/slot sync during this surgical mapping update
-                await syncSessionToCloud(sessionKey, true); // true = skipStaffSync
-            }
+            await runTrackedCloudSync(`Invigilator Assignment (${sessionKey})`, async () => {
+                const okStaff = await syncDataToCloud('staff', sessionKey); // FIX: Ensure mapping changes stick
+                if (!okStaff) throw new Error("Staff/mapping cloud sync failed");
+
+                // 🛡️ [AUDIT FIX]: Removed redundant 'slots' sync here.
+                // Room allotment mapping is already handled by 'staff' and 'session' syncs.
+                // Touching 'slots' here triggers unnecessary Admin Confirmation warnings.
+
+                // Sync the specific room-to-person mapping (Crucial for other PCs)
+                if (typeof syncSessionToCloud === 'function') {
+                    // ⚡ [SPEED FIX]: Skip heavy staff/slot sync during this surgical mapping update
+                    const okSession = await syncSessionToCloud(sessionKey, true); // true = skipStaffSync
+                    if (!okSession) throw new Error("Session mapping cloud sync failed");
+                }
+            }, {
+                retryItems: [
+                    { type: 'staff', sessionKey },
+                    { type: 'session', sessionKey, skipStaffSync: true }
+                ],
+                forceSpinnerOverlay: false
+            });
         }
 
 
@@ -26828,19 +28496,27 @@ const allRooms = Object.values(roomDataMap);
             localSyncPriority[INVIG_MAPPING_KEY] = Date.now();
             
             updateSyncStatus("Saving...", "neutral");
-            if (typeof syncDataToCloud === 'function') {
-                // 📡 DUAL-SYNC FIX: Update BOTH the master staff list and the session record
-                await syncDataToCloud('staff', sessionKey); // FIX: Ensure mapping sticks
-                if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(sessionKey);
+            let autoAssignSyncOk = true;
+            if (isFirebaseCloudUser()) {
+                const syncRes = await runTrackedCloudSync({
+                    title: 'Syncing Auto-Assigned Invigilators...',
+                    detail: `Saving ${changeCount} room assignments for ${sessionKey} to Cloud.`,
+                    pendingSections: ['staff'],
+                    pendingSessions: [{ sessionKey, skipStaffSync: false }]
+                }, async (reportStep) => {
+                    reportStep('Syncing staff assignments...', 40);
+                    await syncDataToCloud('staff', sessionKey, { silent: true, throwOnError: true, reportStep });
+                    reportStep(`Syncing session ${sessionKey}...`, 80);
+                    await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
                     console.log(`✅ Dual-Sync successful for session: ${sessionKey}`);
-                }
+                });
+                autoAssignSyncOk = Boolean(syncRes && syncRes.ok);
             }
             
             renderInvigilationPanel();
 
-            updateSyncStatus("Saved", "success");
-            await UiModal.alert(`Auto-assigned ${changeCount} invigilators.`);
+            updateSyncStatus(autoAssignSyncOk ? "Saved" : "Saved Locally (Pending Cloud)", autoAssignSyncOk ? "success" : "error");
+            await UiModal.alert(autoAssignSyncOk ? `Auto-assigned ${changeCount} invigilators.` : `Auto-assigned ${changeCount} invigilators locally (Cloud Sync Pending).`);
         } else {
             await UiModal.alert("No additional free staff found to assign.");
         }
@@ -26870,16 +28546,25 @@ const allRooms = Object.values(roomDataMap);
             localStorage.setItem(INVIG_MAPPING_KEY, JSON.stringify(allMappings));
 
             // Sync to Cloud
-            if (typeof syncDataToCloud === 'function') {
-                await syncDataToCloud('staff', sessionKey); // FIX: Ensure mapping clear sticks
-                if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(sessionKey);
-                }
+            let clearInvigOk = true;
+            if (isFirebaseCloudUser()) {
+                const syncRes = await runTrackedCloudSync({
+                    title: 'Syncing Invigilator Clear...',
+                    detail: `Clearing assignments for ${sessionKey} in Cloud.`,
+                    pendingSections: ['staff'],
+                    pendingSessions: [{ sessionKey, skipStaffSync: false }]
+                }, async (reportStep) => {
+                    reportStep('Syncing cleared staff mappings...', 40);
+                    await syncDataToCloud('staff', sessionKey, { silent: true, throwOnError: true, reportStep });
+                    reportStep(`Syncing session ${sessionKey}...`, 80);
+                    await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
+                });
+                clearInvigOk = Boolean(syncRes && syncRes.ok);
             }
 
             // Refresh UI
             renderInvigilationPanel();
-            await UiModal.alert("All invigilator assignments cleared for this session.");
+            await UiModal.alert(clearInvigOk ? "All invigilator assignments cleared for this session." : "Cleared locally (Cloud Sync Pending).");
         }
     };
 
@@ -27500,7 +29185,7 @@ if (displayLoc) {
                             studentUpdateCount++;
                         }
                     });
-                    await saveExamDataIDB(allStudentData);
+                    await saveExamDataIDB(allStudentData, false, true);
 
                 }
 
@@ -27576,23 +29261,35 @@ if (displayLoc) {
 
                 // 4. Sync & Reload
                 // MODULAR SYNC (V2) - ITERATIVE UPDATE
-                if (typeof syncSessionToCloud === 'function') {
-                    updateSyncStatus("Syncing all sessions...", "neutral");
-                    // 1. Identify all unique sessions
-                    const allSessions = new Set(allStudentData.map(s => `${s.Date} | ${s.Time}`));
-                    
-                    // 2. Sync each one individually (This updates the V2 docs)
-                    for (const sessionKey of allSessions) {
-                        await syncSessionToCloud(sessionKey);
-                    }
-                    
-                    // 3. Sync Settings/Staff (Global Data)
-                    await syncDataToCloud('settings');
-                    await syncDataToCloud('staff');
+                let normSyncOk = true;
+                if (isFirebaseCloudUser()) {
+                    const allSessions = Array.from(new Set(allStudentData.map(s => `${s.Date} | ${s.Time}`)));
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Syncing Normalized Sessions to Cloud...',
+                        detail: `Uploading master database, settings, and ${allSessions.length} sessions.`,
+                        pendingSections: ['baseData', 'settings', 'staff'],
+                        pendingSessions: allSessions.map(sk => ({ sessionKey: sk, skipStaffSync: false }))
+                    }, async (reportStep) => {
+                        updateSyncStatus("Syncing all sessions...", "neutral");
+                        reportStep('Uploading normalized master student database...', 15);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                        for (let idx = 0; idx < allSessions.length; idx++) {
+                            const sessionKey = allSessions[idx];
+                            const pct = 20 + Math.round(((idx + 1) / Math.max(1, allSessions.length)) * 60);
+                            reportStep(`Syncing session ${idx + 1}/${allSessions.length}: ${sessionKey}...`, pct);
+                            await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                        reportStep('Syncing settings & staff directory...', 90);
+                        await syncDataToCloud('settings', null, { silent: true, throwOnError: true, reportStep });
+                        await syncDataToCloud('staff', null, { silent: true, throwOnError: true, reportStep });
+                    });
+                    normSyncOk = Boolean(syncRes && syncRes.ok);
                 }
 
-                await UiModal.alert(`✅ Normalization Complete!\n\n• Updated ${studentUpdateCount} student records.\n• Merged split sessions.\n\nThe page will now reload.`);
-                window.location.reload();
+                if (normSyncOk) {
+                    await UiModal.alert(`✅ Normalization Complete!\n\n• Updated ${studentUpdateCount} student records.\n• Merged split sessions.\n\nThe page will now reload.`);
+                    window.location.reload();
+                }
 
             } catch (e) {
                 console.error(e);
@@ -28171,13 +29868,26 @@ if (displayLoc) {
         if (subtitle) subtitle.textContent = isMerge ? "Merging Data Modules" : "Replacing Active Database";
         if (badge) badge.textContent = "⚙️";
 
+        window.isDriveRestoringData = true;
         try {
             if (!isMerge) {
+                // Preserve Auth & Workspace keys while wiping local exam data cleanly
+                const preservedKeys = new Map();
+                for (let idx = 0; idx < localStorage.length; idx++) {
+                    const k = localStorage.key(idx);
+                    if (k && (k.startsWith('firebase:') || k.startsWith('sb-') || k === 'my_college_id' || k === 'isAdminUser' || k === 'last_user_email' || k === 'lastActiveViewId' || k === 'lastActiveNavId')) {
+                        preservedKeys.set(k, localStorage.getItem(k));
+                    }
+                }
                 localStorage.clear();
-                await saveExamDataIDB([]);
+                preservedKeys.forEach((v, k) => localStorage.setItem(k, v));
+                if (typeof window.clearAllRoomAllotmentsIDB === 'function') {
+                    await window.clearAllRoomAllotmentsIDB().catch(() => {});
+                }
+                await saveExamDataIDB([], true, true);
             }
 
-            // Restore & Sync securely
+            // Restore & Sync securely (suppress intermediate Cloud auto-sync loops until all keys land)
             let count = 0;
             for (const key of Object.keys(data)) {
                 if (key === 'examBaseData') {
@@ -28188,9 +29898,9 @@ if (displayLoc) {
                         const existingKeys = new Set(existingData.map(getRowKey));
                         
                         const newUniqueData = importedStudents.filter(student => !existingKeys.has(getRowKey(student)));
-                        await saveExamDataIDB([...existingData, ...newUniqueData]);
+                        await saveExamDataIDB([...existingData, ...newUniqueData], true, true);
                     } else {
-                        await saveExamDataIDB(importedStudents);
+                        await saveExamDataIDB(importedStudents, true, true);
                     }
                     count++;
                     
@@ -28219,42 +29929,9 @@ if (displayLoc) {
                             
                             Object.keys(importedSlots).forEach(k => {
                                 if (existingSlots[k]) {
-                                    // 1. Union assigned invigilators (preserves volunteers & existing assignments)
-                                    const exAssigned = existingSlots[k].assigned || [];
-                                    const impAssigned = importedSlots[k].assigned || [];
-                                    existingSlots[k].assigned = [...new Set([...exAssigned, ...impAssigned])];
-
-                                    // 2. Merge assignment metadata (preserve VOLUNTEER, AUTO, ADMIN badges)
-                                    if (importedSlots[k].assignmentMeta || existingSlots[k].assignmentMeta) {
-                                        existingSlots[k].assignmentMeta = {
-                                            ...(importedSlots[k].assignmentMeta || {}),
-                                            ...(existingSlots[k].assignmentMeta || {}) // Live state takes precedence
-                                        };
-                                    }
-
-                                    // 3. Merge unavailability / inconveniences without losing details
-                                    const exUnav = (existingSlots[k].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                    const impUnav = (importedSlots[k].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                    const uniqueUnavEmails = [...new Set([...exUnav, ...impUnav])];
-                                    existingSlots[k].unavailable = uniqueUnavEmails.map(email => {
-                                        const exObj = (existingSlots[k].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                        const impObj = (importedSlots[k].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                        return exObj || impObj || email;
-                                    });
-
-                                    // 4. Merge exchange requests
-                                    existingSlots[k].exchangeRequests = [...new Set([
-                                        ...(existingSlots[k].exchangeRequests || []),
-                                        ...(importedSlots[k].exchangeRequests || [])
-                                    ])];
-
-                                    // 5. Merge legacy volunteers array if present
-                                    if (importedSlots[k].volunteers && Array.isArray(importedSlots[k].volunteers)) {
-                                        if (!existingSlots[k].volunteers) existingSlots[k].volunteers = [];
-                                        importedSlots[k].volunteers.forEach(v => {
-                                            if (!existingSlots[k].volunteers.includes(v)) existingSlots[k].volunteers.push(v);
-                                        });
-                                    }
+                                    existingSlots[k] = typeof mergeInvigilationSlotPeople === 'function'
+                                        ? mergeInvigilationSlotPeople(importedSlots[k], existingSlots[k])
+                                        : importedSlots[k];
                                 } else {
                                     existingSlots[k] = importedSlots[k];
                                 }
@@ -28298,199 +29975,245 @@ if (displayLoc) {
                 }
             }
 
-            // Sync to Cloud (if online) directly to avoid isSyncing queue locks and race conditions
-            if (window.currentCollegeId && navigator.onLine && count > 0) {
-                updateSyncStatus("Restoring Cloud...", "neutral");
-                const { db, doc, setDoc, getDoc, writeBatch } = window.firebase;
-                const cid = window.currentCollegeId;
+            allStudentData = await loadExamDataIDB() || [];
+            if (typeof jsonDataStore !== 'undefined' && jsonDataStore) {
+                jsonDataStore.innerHTML = JSON.stringify(allStudentData);
+            }
 
-                // 1. Sync settings
-                const settingsKeys = [
-                    'examCollegeName', 'examCollegeLogo', 'examRoomConfig', 'examStreamsConfig',
-                    'examSessionNames', 'examRulesConfig', 'examRemunerationConfig',
-                    'examAllKnownSessions', 'examMixingStrategy', 'studentPortalGateMinutes'
-                ];
-                const settingsData = {};
-                settingsKeys.forEach(k => {
-                    const val = localStorage.getItem(k);
-                    if (val !== null) settingsData[k] = val;
-                });
-                settingsData.lastUpdated = new Date().toISOString();
-                if (Object.keys(settingsData).length > 1) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "settings"), settingsData, { merge: true });
-                }
+            let cloudSyncFinalized = true;
+            if (isFirebaseCloudUser() && count > 0) {
+                localStorage.setItem('pendingDriveRestoreSync', 'true');
+                const restoredSessionKeys = Array.from(new Set(allStudentData.map(s => `${(s.Date || '').trim()} | ${(s.Time || '').trim()}`))).filter(sk => sk !== ' | ');
+                const pendingSections = ['settings', 'ops', 'allocation', 'staff', 'baseData'];
+                if (localStorage.getItem('examInvigilationSlots')) pendingSections.push('slots');
 
-                // 2. Sync operations
-                const opsData = {};
-                const valSessions = localStorage.getItem('examAllKnownSessions');
-                if (valSessions !== null) opsData['examAllKnownSessions'] = valSessions;
-                if (Object.keys(opsData).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "operations"), opsData, { merge: true });
-                }
+                const restoreRes = await runTrackedCloudSync({
+                    title: 'Restoring Backup to Cloud...',
+                    detail: `Uploading settings, staff, slots, master database, and ${restoredSessionKeys.length} session(s) to Cloud.`,
+                    pendingSections,
+                    pendingSessions: restoredSessionKeys.map(sk => ({ sessionKey: sk, skipStaffSync: true, publicSeating: false }))
+                }, async (reportStep) => {
+                    updateSyncStatus("Restoring Cloud...", "neutral");
+                    const { db, doc, setDoc, getDoc, getDocs, deleteDoc, collection, query, where, writeBatch, deleteField } = window.firebase;
+                    const cid = getActiveCollegeId();
 
-                // 3. Sync allocation
-                const allocData = {};
-                const valScribe = localStorage.getItem('examScribeList');
-                if (valScribe !== null) allocData['examScribeList'] = valScribe;
-                if (Object.keys(allocData).length > 0) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "allocation"), allocData, { merge: true });
-                }
+                    // 1. Settings, Operations & Allocation
+                    reportStep('Restoring global configuration & registries...', 15);
+                    await syncDataToCloud('settings', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('ops', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('allocation', null, { silent: true, throwOnError: true, reportStep });
 
-                // 4. Sync staff
-                const localStaff = localStorage.getItem('examStaffData');
-                const localMap = localStorage.getItem('examInvigilatorMapping');
-                const staffDataPayload = {};
-                if (localStaff) staffDataPayload.examStaffData = localStaff;
-                if (localMap) staffDataPayload.examInvigilatorMapping = localMap;
-                staffDataPayload.lastUpdated = new Date().toISOString();
-                if (Object.keys(staffDataPayload).length > 1) {
-                    await setDoc(doc(db, "colleges", cid, "system_data", "staff"), staffDataPayload, { merge: true });
-                }
+                    // 2. Staff Directory & Mappings (Preserves existing active cloud staff unless explicitly deleted)
+                    reportStep('Restoring staff directory & room mappings...', 28);
+                    await syncDataToCloud('staff', null, { silent: true, throwOnError: true, reportStep });
 
-                // 5. Sync invigilation slots (daily shards) with People Preservation
-                const localSlotsRaw = localStorage.getItem('examInvigilationSlots');
-                if (localSlotsRaw) {
-                    let slotsObj = {};
-                    try { slotsObj = JSON.parse(localSlotsRaw); } catch(e) {}
-                    if (slotsObj && typeof slotsObj === 'object' && Object.keys(slotsObj).length > 0) {
-                        const shards = {};
-                        const getShardId = (key) => {
-                            try {
-                                const [dRaw] = key.split(' | ');
-                                const dStr = dRaw.replace(/-/g, '.');
-                                const parts = dStr.split('.');
-                                if (parts.length < 3) return "unknown";
-                                return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-                            } catch (e) { return "unknown"; }
-                        };
-                        
-                        Object.keys(slotsObj).forEach(k => {
-                            const sid = getShardId(k);
-                            if (!shards[sid]) shards[sid] = {};
-                            shards[sid][k] = slotsObj[k];
-                        });
-                        
-                        const shardIds = Object.keys(shards);
-                        const CHUNK_SIZE = 450;
-                        for (let i = 0; i < shardIds.length; i += CHUNK_SIZE) {
-                            const batch = writeBatch(db);
-                            const chunk = shardIds.slice(i, i + CHUNK_SIZE);
-                            for (const sid of chunk) {
-                                const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
-                                let finalShardData = shards[sid] || {};
+                    // 3. Invigilation Slots & Advance Unavailability (ALWAYS People Preservation — protects Attendance, Volunteers, Unavailability)
+                    const localSlotsRaw = localStorage.getItem('examInvigilationSlots');
+                    if (localSlotsRaw) {
+                        reportStep('Restoring daily invigilation slots with People Preservation...', 40);
+                        let slotsObj = {};
+                        try { slotsObj = JSON.parse(localSlotsRaw); } catch (_) {}
+                        if (slotsObj && typeof slotsObj === 'object' && Object.keys(slotsObj).length > 0) {
+                            const shards = {};
+                            const getShardId = (key) => {
+                                try {
+                                    const [dRaw] = key.split(' | ');
+                                    const parts = (dRaw || '').replace(/[-/]/g, '.').split('.');
+                                    if (parts.length < 3) return "unknown";
+                                    return (parts[0].length === 4)
+                                        ? `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`
+                                        : `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+                                } catch (_) { return "unknown"; }
+                            };
+                            Object.keys(slotsObj).forEach(k => {
+                                const sid = getShardId(k);
+                                if (!shards[sid]) shards[sid] = {};
+                                shards[sid][k] = slotsObj[k];
+                            });
 
-                                // 🛡️ Cloud Merge: Ensure active cloud volunteering and inconveniences are preserved
-                                if (isMerge) {
-                                    try {
-                                        const cloudSnap = await getDoc(shardRef);
-                                        if (cloudSnap.exists()) {
-                                            const cloudShard = JSON.parse(cloudSnap.data().data || '{}');
-                                            Object.keys(cloudShard).forEach(sk => {
-                                                const cSlot = cloudShard[sk];
-                                                if (finalShardData[sk]) {
-                                                    // Union assignments
-                                                    const lAssigned = finalShardData[sk].assigned || [];
-                                                    const cAssigned = cSlot.assigned || [];
-                                                    finalShardData[sk].assigned = [...new Set([...lAssigned, ...cAssigned])];
+                            const existingCloudSnap = await cloudOpWithNetworkGuard(
+                                getDocs(collection(db, "colleges", cid, "slots_daily")),
+                                'reading cloud daily slot shards for restore merge',
+                                25000
+                            );
+                            const existingCloudByShard = {};
+                            existingCloudSnap.forEach(s => {
+                                try { existingCloudByShard[s.id] = JSON.parse(s.data().data || '{}'); } catch (_) {}
+                            });
 
-                                                    // Merge metadata (preserves VOLUNTEER status)
-                                                    if (cSlot.assignmentMeta || finalShardData[sk].assignmentMeta) {
-                                                        finalShardData[sk].assignmentMeta = {
-                                                            ...(cSlot.assignmentMeta || {}),
-                                                            ...(finalShardData[sk].assignmentMeta || {})
-                                                        };
-                                                    }
-
-                                                    // Union inconveniences
-                                                    const lUnav = (finalShardData[sk].unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                                    const cUnav = (cSlot.unavailable || []).map(u => typeof u === 'string' ? u : u.email);
-                                                    const uniqueUnav = [...new Set([...lUnav, ...cUnav])];
-                                                    finalShardData[sk].unavailable = uniqueUnav.map(email => {
-                                                        const cObj = (cSlot.unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                                        const lObj = (finalShardData[sk].unavailable || []).find(u => (typeof u === 'string' ? u : u.email) === email);
-                                                        return cObj || lObj || email;
-                                                    });
-
-                                                    // Union exchanges
-                                                    finalShardData[sk].exchangeRequests = [...new Set([
-                                                        ...(finalShardData[sk].exchangeRequests || []),
-                                                        ...(cSlot.exchangeRequests || [])
-                                                    ])];
-                                                } else {
-                                                    // Preserve slot from cloud if missing from backup
-                                                    finalShardData[sk] = cSlot;
-                                                }
-                                            });
+                            const shardIds = Object.keys(shards);
+                            for (let i = 0; i < shardIds.length; i += 450) {
+                                const batch = writeBatch(db);
+                                shardIds.slice(i, i + 450).forEach(sid => {
+                                    const shardRef = doc(db, "colleges", cid, "slots_daily", sid);
+                                    const finalShardData = shards[sid] || {};
+                                    const cloudShard = existingCloudByShard[sid] || {};
+                                    Object.keys(cloudShard).forEach(sk => {
+                                        const cSlot = cloudShard[sk];
+                                        if (finalShardData[sk]) {
+                                            finalShardData[sk] = mergeInvigilationSlotPeople(finalShardData[sk], cSlot);
+                                        } else if (slotHasPeopleData(cSlot) || isMerge) {
+                                            finalShardData[sk] = isMerge ? cSlot : { ...cSlot, required: 0, studentCount: 0, isGhost: true };
                                         }
-                                    } catch (cloudErr) {
-                                        console.warn("Restore cloud shard merge note:", sid, cloudErr);
-                                    }
-                                }
-
-                                if (isMerge) {
+                                    });
                                     Object.assign(slotsObj, finalShardData);
-                                }
-
-                                batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: new Date() });
+                                    batch.set(shardRef, { data: JSON.stringify(finalShardData), lastUpdated: new Date() });
+                                });
+                                await cloudOpWithNetworkGuard(batch.commit(), 'saving restored daily slot shards', 25000);
                             }
-                            await batch.commit();
-                        }
-
-                        if (isMerge) {
                             localStorage.setItem('examInvigilationSlots', JSON.stringify(slotsObj));
                         }
                     }
-                }
 
-                // 6. Sync advanced unavailability with People Preservation
-                const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
-                if (localUnavRaw) {
-                    const slotsRef = doc(db, "colleges", cid, "system_data", "slots");
-                    let finalUnav = JSON.parse(localUnavRaw || '{}');
-
-                    if (isMerge) {
-                        try {
-                            const cloudSnap = await getDoc(slotsRef);
-                            if (cloudSnap.exists()) {
-                                const cloudUnav = JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}');
-                                Object.keys(cloudUnav).forEach(d => {
-                                    if (!finalUnav[d]) {
-                                        finalUnav[d] = cloudUnav[d];
-                                    } else {
-                                        ['FN', 'AN'].forEach(sess => {
-                                            const cList = cloudUnav[d][sess] || [];
-                                            const lList = finalUnav[d][sess] || [];
-                                            const lEmails = lList.map(u => typeof u === 'string' ? u : u.email);
-                                            cList.forEach(cu => {
-                                                const cEmail = typeof cu === 'string' ? cu : cu.email;
-                                                if (!lEmails.includes(cEmail)) lList.push(cu);
-                                            });
-                                            finalUnav[d][sess] = lList;
+                    const localUnavRaw = localStorage.getItem('invigAdvanceUnavailability');
+                    const slotsMetaRef = doc(db, "colleges", cid, "system_data", "slots");
+                    const cloudSlotsMetaSnap = await cloudOpWithNetworkGuard(
+                        getDoc(slotsMetaRef),
+                        'reading advance unavailability for restore merge',
+                        20000
+                    );
+                    const metaUpdate = {};
+                    if (localUnavRaw) {
+                        let finalUnav = {};
+                        try { finalUnav = JSON.parse(localUnavRaw || '{}'); } catch (_) {}
+                        if (cloudSlotsMetaSnap.exists() && cloudSlotsMetaSnap.data().invigAdvanceUnavailability) {
+                            const cloudUnav = JSON.parse(cloudSlotsMetaSnap.data().invigAdvanceUnavailability || '{}');
+                            Object.keys(cloudUnav).forEach(d => {
+                                if (!finalUnav[d]) {
+                                    finalUnav[d] = cloudUnav[d];
+                                } else {
+                                    ['FN', 'AN'].forEach(sess => {
+                                        const cList = cloudUnav[d][sess] || [];
+                                        const lList = finalUnav[d][sess] || [];
+                                        const lEmails = new Set(lList.map(u => typeof u === 'string' ? u : u?.email));
+                                        cList.forEach(cu => {
+                                            const cEmail = typeof cu === 'string' ? cu : cu?.email;
+                                            if (cEmail && !lEmails.has(cEmail)) lList.push(cu);
                                         });
-                                    }
-                                });
+                                        finalUnav[d][sess] = lList;
+                                    });
+                                }
+                            });
+                        }
+                        metaUpdate.invigAdvanceUnavailability = JSON.stringify(finalUnav);
+                        localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(finalUnav));
+                    }
+                    if (cloudSlotsMetaSnap.exists() && cloudSlotsMetaSnap.data().examInvigilationSlots !== undefined && deleteField) {
+                        metaUpdate.examInvigilationSlots = deleteField();
+                    }
+                    if (Object.keys(metaUpdate).length > 0) {
+                        await cloudOpWithNetworkGuard(setDoc(slotsMetaRef, metaUpdate, { merge: true }), 'saving restored unavailability', 20000);
+                    }
+                    localStorage.removeItem('pendingInvigilationRestoreSync');
+
+                    // 4. Master Student Database
+                    reportStep('Uploading restored master student database...', 55);
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+
+                    // 5. In Replace Mode, remove obsolete pre-restore Cloud sessions & public seating (never touches Invigilation Slots)
+                    const restoredIdSet = new Set(restoredSessionKeys.map(sk => generateSessionId(sk)));
+                    if (!isMerge) {
+                        reportStep('Cleaning obsolete pre-restore Cloud sessions...', 65);
+                        const [cloudSessSnap, cloudStuSnap, pubSnap] = await cloudOpWithNetworkGuard(
+                            Promise.all([
+                                getDocs(collection(db, 'colleges', cid, 'sessions')),
+                                getDocs(collection(db, 'colleges', cid, 'session_students')),
+                                getDocs(query(collection(db, 'public_seating'), where('collegeId', '==', cid)))
+                            ]),
+                            'scanning stale sessions for replace cleanup',
+                            25000
+                        );
+                        for (const sDoc of cloudSessSnap.docs) {
+                            if (!restoredIdSet.has(sDoc.id)) {
+                                await cloudOpWithNetworkGuard(deleteDoc(sDoc.ref), 'cleaning stale cloud session', 15000);
                             }
-                        } catch (cloudUnavErr) {
-                            console.warn("Advance unavailability cloud merge note:", cloudUnavErr);
+                        }
+                        for (const stDoc of cloudStuSnap.docs) {
+                            const baseId = stDoc.id.split('_chunk_')[0];
+                            if (!restoredIdSet.has(baseId)) {
+                                await cloudOpWithNetworkGuard(deleteDoc(stDoc.ref), 'cleaning stale cloud session students', 15000);
+                            }
+                        }
+                        for (const pDoc of pubSnap.docs) {
+                            await cloudOpWithNetworkGuard(deleteDoc(pDoc.ref), 'cleaning stale public seating', 15000);
                         }
                     }
 
-                    await setDoc(slotsRef, { 
-                        invigAdvanceUnavailability: JSON.stringify(finalUnav) 
-                    }, { merge: true });
-                    localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(finalUnav));
-                }
-            }
+                    // 6. Upload All Restored Sessions & Rebuild Public Seating Index
+                    const today = new Date();
+                    today.setHours(0, 0, 0, 0);
+                    const publicIndexSessions = {};
+                    const allScribes = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                    const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
 
-            localStorage.setItem('pendingDriveRestoreSync', 'true');
+                    for (let i = 0; i < restoredSessionKeys.length; i++) {
+                        const skey = restoredSessionKeys[i];
+                        const pct = 70 + Math.round(((i + 1) / Math.max(1, restoredSessionKeys.length)) * 25);
+                        reportStep(`Syncing restored session ${i + 1}/${restoredSessionKeys.length}: ${skey}...`, pct);
+                        await syncSessionToCloud(skey, true, { silent: true, throwOnError: true, reportStep });
+
+                        let sAllot = allRoomAllots[skey];
+                        if ((!sAllot || sAllot.length === 0) && typeof window.getRoomAllotmentIDB === 'function') {
+                            sAllot = await window.getRoomAllotmentIDB(skey).catch(() => null);
+                        }
+                        if (Array.isArray(sAllot) && sAllot.length > 0) {
+                            try {
+                                const [dRaw] = skey.split(' | ');
+                                const [d, m, y] = (dRaw || '').replace(/-/g, '.').split('.');
+                                const sDate = new Date(y, m - 1, d);
+                                if (sDate >= today) {
+                                    let sScribe = allScribes[skey];
+                                    if (!sScribe && typeof window.getScribeAllotmentIDB === 'function') {
+                                        sScribe = await window.getScribeAllotmentIDB(skey).catch(() => null);
+                                    }
+                                    await publishSeatingToPublic(skey, sAllot, sScribe || {}, true);
+                                    publicIndexSessions[skey] = { docId: `${cid}_${generateSessionId(skey)}`, lastUpdated: Date.now() };
+                                }
+                            } catch (_) {}
+                        }
+                    }
+
+                    if (Object.keys(publicIndexSessions).length > 0) {
+                        const indexRef = doc(db, 'public_seating', cid);
+                        let mergedPub = publicIndexSessions;
+                        if (isMerge) {
+                            const prevPub = await cloudOpWithNetworkGuard(getDoc(indexRef), 'reading public seating index for merge', 15000);
+                            if (prevPub.exists() && prevPub.data().sessions) {
+                                mergedPub = { ...prevPub.data().sessions, ...publicIndexSessions };
+                            }
+                        }
+                        const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
+                        const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+                        const savedLogo = localStorage.getItem(COLLEGE_LOGO_KEY) || '';
+                        await cloudOpWithNetworkGuard(
+                            setDoc(indexRef, {
+                                collegeId: cid,
+                                collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                                collegeLogo: savedLogo,
+                                gateMinutes: currentGateMins,
+                                sessions: mergedPub
+                            }),
+                            'updating Student Portal index after restore',
+                            20000
+                        );
+                    }
+
+                    localStorage.setItem('lastBaseDataSync', new Date().toISOString());
+                    localStorage.removeItem('pendingDriveRestoreSync');
+                    updateSyncStatus("Cloud Restore Complete!", "success");
+                });
+                cloudSyncFinalized = Boolean(restoreRes && restoreRes.ok);
+            } else {
+                localStorage.removeItem('pendingDriveRestoreSync');
+            }
 
             // Transition to Step 3 (Outcome)
             if (stepExec) stepExec.classList.add('hidden');
             if (stepComplete) stepComplete.classList.remove('hidden');
 
-            if (title) title.textContent = "Recovery Successful";
-            if (subtitle) subtitle.textContent = "System Restored & Synchronized";
-            if (badge) badge.textContent = "✅";
+            if (title) title.textContent = cloudSyncFinalized ? "Recovery Successful" : "Restored Locally (Cloud Pending)";
+            if (subtitle) subtitle.textContent = cloudSyncFinalized ? "System Restored & Synchronized" : "Click Retry Cloud Sync after reload";
+            if (badge) badge.textContent = cloudSyncFinalized ? "✅" : "⚠️";
 
             const iconBox = document.getElementById('restore-complete-icon-box');
             const compTitle = document.getElementById('restore-complete-title');
@@ -28498,11 +30221,17 @@ if (displayLoc) {
             const reloadBtn = document.getElementById('btn-restore-complete-reload');
 
             if (iconBox) {
-                iconBox.textContent = "✅";
-                iconBox.className = "w-16 h-16 rounded-3xl bg-green-100 text-green-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-green-200";
+                iconBox.textContent = cloudSyncFinalized ? "✅" : "⚠️";
+                iconBox.className = cloudSyncFinalized
+                    ? "w-16 h-16 rounded-3xl bg-green-100 text-green-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-green-200"
+                    : "w-16 h-16 rounded-3xl bg-amber-100 text-amber-600 mx-auto flex items-center justify-center text-3xl shadow-inner border border-amber-200";
             }
-            if (compTitle) compTitle.textContent = "Recovery Successful!";
-            if (compMsg) compMsg.textContent = `Restored ${count} data modules (${isMerge ? 'Merged safely with active data' : 'Replaced active database cleanly'}). Cloud synchronization finalized.`;
+            if (compTitle) compTitle.textContent = cloudSyncFinalized ? "Recovery Successful!" : "Restored Locally (Cloud Sync Pending)";
+            if (compMsg) {
+                compMsg.textContent = cloudSyncFinalized
+                    ? `Restored ${count} data modules (${isMerge ? 'Merged safely with active data' : 'Replaced active database cleanly'}). Cloud & Student Portal synchronization finalized.`
+                    : `Restored ${count} data modules locally, but Cloud upload was interrupted. After reload, use the Retry Cloud Sync banner once internet returns.`;
+            }
             if (reloadBtn) {
                 reloadBtn.innerHTML = "<span>🔄 Reload Application Now</span>";
                 reloadBtn.onclick = () => window.location.reload();
@@ -28511,6 +30240,8 @@ if (displayLoc) {
         } catch (err) {
             console.error("Full Restore Error:", err);
             window.showRestoreErrorModal("Restore Failed", "An error occurred during restore: " + err.message);
+        } finally {
+            window.isDriveRestoringData = false;
         }
     };
 
@@ -30264,18 +31995,31 @@ window.executeGlobalExamRename = async function() {
             }
         });
 
-        await saveExamDataIDB(allStudentData);
-        if (typeof syncDataToCloud === 'function') {
-            await syncDataToCloud('baseData');
-        }
-        for (const sess of affectedSessions) {
-            if (typeof syncSessionToCloud === 'function') {
-                await syncSessionToCloud(sess);
-            }
+        await saveExamDataIDB(allStudentData, false, true);
+        let renameSyncOk = true;
+        if (isFirebaseCloudUser()) {
+            const sessList = Array.from(affectedSessions);
+            const syncRes = await runTrackedCloudSync({
+                title: 'Syncing Renamed Exam to Cloud...',
+                detail: `Updating master database and ${sessList.length} affected session(s).`,
+                pendingSections: ['baseData'],
+                pendingSessions: sessList.map(sk => ({ sessionKey: sk, skipStaffSync: false }))
+            }, async (reportStep) => {
+                reportStep('Uploading master student database...', 25);
+                await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                for (let idx = 0; idx < sessList.length; idx++) {
+                    const sess = sessList[idx];
+                    reportStep(`Syncing session ${idx + 1}/${sessList.length}: ${sess}...`, 35 + Math.round(((idx + 1) / Math.max(1, sessList.length)) * 60));
+                    await syncSessionToCloud(sess, false, { silent: true, throwOnError: true, reportStep });
+                }
+            });
+            renameSyncOk = Boolean(syncRes && syncRes.ok);
         }
 
-        await UiModal.alert(`✅ Successfully renamed ${updatedCount} student record(s) across ${affectedSessions.size} session(s) to:\n"${targetExam}".\n\nSyncing to cloud and refreshing...`);
-        window.location.reload();
+        if (renameSyncOk) {
+            await UiModal.alert(`✅ Successfully renamed ${updatedCount} student record(s) across ${affectedSessions.size} session(s) to:\n"${targetExam}".`);
+            window.location.reload();
+        }
     } catch (e) {
         console.error("Error during global exam rename:", e);
         await UiModal.alert("Error during global exam rename: " + e.message);
@@ -30576,8 +32320,7 @@ window.executeBulkDelete = async function() {
                 'examAbsenteeList',
                 'examQPCodes',
                 'examInvigilatorMapping',
-                'examHistoricalMeta',
-                'examInvigilationSlots'
+                'examHistoricalMeta'
             ];
             
             auxKeys.forEach(key => {
@@ -30612,32 +32355,19 @@ window.executeBulkDelete = async function() {
             }
         }
 
-        // 3. Sync to Cloud (Smart Handling)
+        // 3. Classify Deleted vs Modified Sessions (before tracked sync)
+        const fullyDeletedSessions = [];
+        const updatedSessions = [];
         for (const sessionKey of sessionsToDelete) {
             const [dPart, tPart] = sessionKey.split(' | ');
             const remainingInSession = allStudentData.filter(s =>
                 (s.Date || "").trim() === (dPart || "").trim() &&
                 (s.Time || "").trim() === (tPart || "").trim()
             );
-
             if (remainingInSession.length === 0) {
-                // Entire session is empty -> Full Delete from Cloud (Skip indexHammer)
-                await deleteSessionFromCloud(sessionKey, true);
+                fullyDeletedSessions.push(sessionKey);
             } else {
-                // Session still has other exam data -> Re-sync updated state to Cloud
-                if (typeof syncSessionToCloud === 'function') {
-                    // ⚡ [SPEED FIX]: Skip staff sync inside the loop; we do a single sync at the end.
-                    await syncSessionToCloud(sessionKey, true);
-                    
-                    // --- 🛡️ [AUDIT FIX]: Update Public Seating Portal ---
-                    // Ensures deleted students are removed from the searchable portal.
-                    if (typeof publishSeatingToPublic === 'function') {
-                        const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
-                        const allScribeAllots = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
-                        // ⚡ BULK MODE: Update the session doc, but skip updating the master index every time.
-                        await publishSeatingToPublic(sessionKey, allRoomAllots[sessionKey], allScribeAllots[sessionKey], true);
-                    }
-                }
+                updatedSessions.push(sessionKey);
             }
         }
 
@@ -30666,43 +32396,113 @@ window.executeBulkDelete = async function() {
         const finalRegistry = Array.from(sessionsInDb).sort();
         localStorage.setItem('examAllKnownSessions', JSON.stringify(finalRegistry));
 
-        // --- ⚡ [AUTHORITATIVE PORTAL FLUSH]: Final Student Portal Sync ---
-        // Authoritatively rebuild the Public Seating Index from the final registry.
-        if (window.firebase && currentCollegeId) {
-            const { db, doc, setDoc } = window.firebase;
-            const indexRef = doc(db, 'public_seating', currentCollegeId);
-            const newPublicSessions = {};
-            
-            finalRegistry.forEach(sk => {
-                const docId = `${currentCollegeId}_${generateSessionId(sk)}`;
-                newPublicSessions[sk] = { docId, lastUpdated: Date.now() };
-            });
+        // --- ⚡ [AUTHORITATIVE PORTAL FLUSH + CLOUD SYNC] ---
+        let bulkDeleteSyncOk = true;
+        if (isFirebaseCloudUser()) {
+            const syncRes = await runTrackedCloudSync({
+                title: 'Syncing Session Cleanup to Cloud...',
+                detail: 'Deleting removed sessions, updating public portal index, and syncing Cloud.',
+                pendingSections: ['ops', 'allocation', 'baseData'],
+                deleteSessions: fullyDeletedSessions,
+                pendingSessions: updatedSessions.map(sk => ({ sessionKey: sk, skipStaffSync: true, publicSeating: true }))
+            }, async (reportStep) => {
+                const totalItems = fullyDeletedSessions.length + updatedSessions.length;
+                let doneItems = 0;
 
-            // 🛡️ [PURGE FIX]: Remove { merge: true } to authoritatively overwrite the index.
-            // This ensures that deleted sessions are actually removed from the student portal.
-            const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
-            const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
-            await setDoc(indexRef, {
-                collegeId: currentCollegeId,
-                collegeName: localStorage.getItem('examCollegeName') || 'My College',
-                collegeLogo: localStorage.getItem(COLLEGE_LOGO_KEY) || '',
-                gateMinutes: currentGateMins,
-                sessions: newPublicSessions
-            });
-            console.log("🚀 [Portal Sync]: Authoritative Index Flush Complete.");
-        }
-        // 4. Final Cloud Sync
-        if (typeof syncDataToCloud === 'function') {
-            try {
-                await syncDataToCloud('ops');
-                await syncDataToCloud('allocation');
-                await syncDataToCloud('baseData');
-            } catch (syncErr) {
-                if (syncErr.message && syncErr.message.includes('Missing or insufficient permissions')) {
-                    console.warn("Basic user: Skipping Firebase cloud sync during delete.");
-                } else {
-                    throw syncErr;
+                for (const sessionKey of fullyDeletedSessions) {
+                    doneItems++;
+                    reportStep(`Deleting ${sessionKey} (${doneItems}/${Math.max(1, totalItems)})...`, Math.round((doneItems / Math.max(1, totalItems)) * 45));
+                    await deleteSessionFromCloud(sessionKey, true, { silentTracked: true, throwOnError: true, reportStep });
                 }
+
+                for (const sessionKey of updatedSessions) {
+                    doneItems++;
+                    reportStep(`Updating remaining candidates in ${sessionKey} (${doneItems}/${Math.max(1, totalItems)})...`, Math.round((doneItems / Math.max(1, totalItems)) * 45));
+                    if (typeof syncSessionToCloud === 'function') {
+                        await syncSessionToCloud(sessionKey, true, { silent: true, throwOnError: true, reportStep });
+                        if (typeof publishSeatingToPublic === 'function') {
+                            const allRoomAllots = JSON.parse(localStorage.getItem('examRoomAllotment') || '{}');
+                            const allScribeAllots = JSON.parse(localStorage.getItem('examScribeAllotment') || '{}');
+                            let sAllot = allRoomAllots[sessionKey];
+                            if ((!sAllot || sAllot.length === 0) && typeof window.getRoomAllotmentIDB === 'function') {
+                                sAllot = await window.getRoomAllotmentIDB(sessionKey).catch(() => null);
+                            }
+                            await publishSeatingToPublic(sessionKey, sAllot || [], allScribeAllots[sessionKey] || {}, true);
+                        }
+                    }
+                }
+
+                reportStep('Updating Student Portal index...', 60);
+                const { db, doc, getDoc, setDoc, deleteDoc } = window.firebase;
+                const indexRef = doc(db, 'public_seating', currentCollegeId);
+                const existingIndexSnap = await cloudOpWithNetworkGuard(
+                    getDoc(indexRef),
+                    'reading public seating index for delete cleanup',
+                    20000
+                );
+                if (existingIndexSnap.exists()) {
+                    const existingData = existingIndexSnap.data() || {};
+                    const existingSessions = { ...(existingData.sessions || {}) };
+                    const deletedSet = new Set(fullyDeletedSessions);
+                    const today = new Date();
+                    today.setHours(0, 0, 0, 0);
+
+                    for (const [sKey, meta] of Object.entries(existingSessions)) {
+                        let shouldDelete = deletedSet.has(sKey);
+                        if (!shouldDelete) {
+                            try {
+                                const [dRaw] = sKey.split(' | ');
+                                const [d, m, y] = dRaw.replace(/-/g, '.').split('.');
+                                const sessionDate = new Date(y, m - 1, d);
+                                if (sessionDate < today) {
+                                    shouldDelete = true;
+                                    if (meta && meta.docId) {
+                                        await deleteDoc(doc(db, 'public_seating', meta.docId)).catch(() => {});
+                                    }
+                                }
+                            } catch (_) {}
+                        }
+                        if (shouldDelete) delete existingSessions[sKey];
+                    }
+
+                    updatedSessions.forEach(sk => {
+                        if (existingSessions[sk]) {
+                            existingSessions[sk].lastUpdated = Date.now();
+                        }
+                    });
+
+                    const savedGateRaw = localStorage.getItem('studentPortalGateMinutes');
+                    const currentGateMins = (savedGateRaw === 'locked') ? 'locked' : (parseInt(savedGateRaw) || 45);
+                    await cloudOpWithNetworkGuard(
+                        setDoc(indexRef, {
+                            collegeId: currentCollegeId,
+                            collegeName: localStorage.getItem('examCollegeName') || 'My College',
+                            collegeLogo: localStorage.getItem(COLLEGE_LOGO_KEY) || '',
+                            gateMinutes: currentGateMins,
+                            sessions: existingSessions
+                        }),
+                        'updating public seating index after delete',
+                        20000
+                    );
+                }
+
+                reportStep('Syncing session registry & master database...', 80);
+                try {
+                    await syncDataToCloud('ops', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('allocation', null, { silent: true, throwOnError: true, reportStep });
+                    await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
+                } catch (syncErr) {
+                    if (syncErr.message && (syncErr.message.includes('Missing or insufficient permissions') || syncErr.message.includes('row-level security'))) {
+                        console.warn("Basic user: Skipping cloud sync during delete.");
+                    } else {
+                        throw syncErr;
+                    }
+                }
+            });
+            bulkDeleteSyncOk = Boolean(syncRes && syncRes.ok);
+        } else {
+            for (const sessionKey of fullyDeletedSessions) {
+                await deleteSessionFromCloud(sessionKey, true);
             }
         }
 
@@ -30715,8 +32515,10 @@ window.executeBulkDelete = async function() {
             localStorage.setItem('examAllKnownSessions', JSON.stringify(knownRegistry));
         }
 
-        await UiModal.alert(`✅ Successfully deleted ${sessionsToDelete.length} sessions.\nInvigilation Volunteers have been preserved.`);
-        window.location.reload();
+        if (bulkDeleteSyncOk) {
+            await UiModal.alert(`✅ Successfully deleted ${sessionsToDelete.length} sessions.\nInvigilation Volunteers have been preserved.`);
+            window.location.reload();
+        }
     } catch (error) {
         console.error("Delete Error:", error);
         await UiModal.alert("An error occurred: " + error.message);
@@ -31072,32 +32874,37 @@ window.downloadInvigilationListPDF = async function () {
             if (currentText === "Saving..." || currentText === "Connecting...") return;
 
             if (await UiModal.confirm('Force Cloud Sync', "☁️ FORCE SYNC: Save all local data to the Cloud now?")) {
-                if (typeof syncDataToCloud === 'function') {
-                    updateSyncStatus("Saving...", "neutral");
-        
-                    // MODULAR FORCE SYNC (V2)
-                    updateSyncStatus("Syncing Global Config...", "neutral");
-                    await syncDataToCloud('settings');
-                    await syncDataToCloud('ops');
-                    await syncDataToCloud('allocation');
-                    await syncDataToCloud('staff');
-                    // FIX: Force Sync should trust the local data 100%
-                    // REMOVED: await syncDataToCloud('slots', "FORCE_OVERWRITE");
-                    await syncDataToCloud('baseData'); // ☁️ FORCE MASTER SYNC
-                    // REMOVED: await syncDataToCloud('heavy'); <--- GONE
+                if (isFirebaseCloudUser()) {
+                    const allSessions = Array.from(new Set(allStudentData.map(s => `${s.Date} | ${s.Time}`)));
+                    const syncRes = await runTrackedCloudSync({
+                        title: 'Force Syncing All Data to Cloud...',
+                        detail: `Uploading settings, master student database, and ${allSessions.length} sessions.`,
+                        pendingSections: ['settings', 'ops', 'allocation', 'staff', 'baseData'],
+                        pendingSessions: allSessions.map(sk => ({ sessionKey: sk, skipStaffSync: false, publicSeating: false }))
+                    }, async (reportStep) => {
+                        updateSyncStatus("Saving...", "neutral");
+                        reportStep("Syncing global configuration...", 12);
+                        await syncDataToCloud('settings', null, { silent: true, throwOnError: true, reportStep });
+                        reportStep("Syncing session registry...", 20);
+                        await syncDataToCloud('ops', null, { silent: true, throwOnError: true, reportStep });
+                        reportStep("Syncing scribe registry...", 28);
+                        await syncDataToCloud('allocation', null, { silent: true, throwOnError: true, reportStep });
+                        reportStep("Syncing staff & mappings...", 36);
+                        await syncDataToCloud('staff', null, { silent: true, throwOnError: true, reportStep });
+                        reportStep("Uploading master student database...", 48);
+                        await syncDataToCloud('baseData', null, { silent: true, throwOnError: true, reportStep });
 
-                    // Iteratively sync all sessions (Ensures V2 documents are fresh)
-                    const allSessions = new Set(allStudentData.map(s => `${s.Date} | ${s.Time}`));
-                    let count = 0;
-                    for (const sessionKey of allSessions) {
-                        count++;
-                        updateSyncStatus(`Syncing Session ${count}/${allSessions.size}...`, "neutral");
-                        await syncSessionToCloud(sessionKey);
-                    }
-                    
-                    updateSyncStatus("All Synced!", "success");
+                        for (let i = 0; i < allSessions.length; i++) {
+                            const sessionKey = allSessions[i];
+                            updateSyncStatus(`Syncing Session ${i + 1}/${allSessions.length}...`, "neutral");
+                            const pct = 52 + Math.round(((i + 1) / Math.max(1, allSessions.length)) * 45);
+                            reportStep(`Syncing session ${i + 1}/${allSessions.length}: ${sessionKey}...`, pct);
+                            await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
+                        }
+                    });
+                    updateSyncStatus(syncRes && syncRes.ok ? "All Synced!" : "Save Failed", syncRes && syncRes.ok ? "success" : "error");
                 } else {
-                    await UiModal.alert("Sync function is not ready yet.");
+                    await UiModal.alert("Cloud sync is available only when signed into a Cloud college workspace.");
                 }
             }
         });
@@ -31770,17 +33577,30 @@ window.addEventListener('message', async (event) => {
             });
 
             console.log(`Pushing ${affectedSessions.size} sessions to Invigilation Portal...`);
-            for (const sessionKey of affectedSessions) {
-                if (typeof syncSessionToCloud === 'function') {
-                    await syncSessionToCloud(sessionKey);
-                }
+            const affectedArr = Array.from(affectedSessions);
+            let extSyncOk = true;
+            if (isFirebaseCloudUser()) {
+                const syncRes = await runTrackedCloudSync({
+                    title: 'Syncing Extension Data to Cloud...',
+                    detail: `Uploading ${affectedArr.length} session(s) to Cloud.`,
+                    pendingSessions: affectedArr.map(sk => ({ sessionKey: sk, skipStaffSync: false }))
+                }, async (reportStep) => {
+                    for (let idx = 0; idx < affectedArr.length; idx++) {
+                        const sessionKey = affectedArr[idx];
+                        reportStep(`Syncing session ${idx + 1}/${affectedArr.length}: ${sessionKey}...`, 20 + Math.round(((idx + 1) / Math.max(1, affectedArr.length)) * 75));
+                        await syncSessionToCloud(sessionKey, false, { silent: true, throwOnError: true, reportStep });
+                    }
+                });
+                extSyncOk = Boolean(syncRes && syncRes.ok);
             }
 
             // 3. REFRESH UI
             if (typeof refreshAllStats === 'function') refreshAllStats();
             if (typeof populate_session_dropdown === 'function') populate_session_dropdown();
 
-            await UiModal.alert(`✅ Extension Sync Successful!\n\n${incomingData.length} students loaded and pushed to Invigilation Portal.`);
+            if (extSyncOk) {
+                await UiModal.alert(`✅ Extension Sync Successful!\n\n${incomingData.length} students loaded and pushed to Invigilation Portal.`);
+            }
         } catch (err) {
             console.error("Extension Sync Failed:", err);
             await UiModal.alert("❌ Extension Sync Failed. Check console for details.");
@@ -31806,19 +33626,30 @@ document.addEventListener("visibilitychange", () => {
             startCloudPolling(window._currentSyncHandle);
         }
         
-        // 2. Auto-Refresh the exact data for the tab you are currently looking at
+        // 2. Auto-Refresh active tab data AND flush any pending Cloud retries if online
+        if (typeof isFirebaseCloudUser === 'function' && isFirebaseCloudUser() && navigator.onLine && typeof hasPendingCloudSyncs === 'function' && hasPendingCloudSyncs() && typeof scheduleAutoRetryPendingCloudSync === 'function') {
+            scheduleAutoRetryPendingCloudSync(400);
+        }
+
         if (typeof viewQPCodes !== 'undefined' && !viewQPCodes.classList.contains('hidden')) {
             const qpSelect = document.getElementById('session-select-qp');
             if (qpSelect && qpSelect.value && typeof window.fetchQPDataForSession === 'function') window.fetchQPDataForSession(qpSelect.value);
         }
         else if (typeof viewAbsentees !== 'undefined' && !viewAbsentees.classList.contains('hidden')) {
-            if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
+            const absSel = document.getElementById('session-select');
+            if (absSel && absSel.value && typeof window.fetchSessionOpsForSession === 'function') window.fetchSessionOpsForSession(absSel.value);
+            else if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
         }
         else if (typeof viewReports !== 'undefined' && !viewReports.classList.contains('hidden')) {
-            if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
+            const repSel = document.getElementById('reports-session-select');
+            if (repSel && repSel.value && repSel.value !== 'all' && typeof window.fetchSessionOpsForSession === 'function') window.fetchSessionOpsForSession(repSel.value);
+            else if (typeof window.fetchOperationsData === 'function') window.fetchOperationsData();
         }
         else if (typeof viewRoomAllotment !== 'undefined' && !viewRoomAllotment.classList.contains('hidden')) {
             if (typeof window.fetchSettingsData === 'function') window.fetchSettingsData();
+            if (typeof currentSessionKey !== 'undefined' && currentSessionKey && typeof window.fetchSessionOpsForSession === 'function') {
+                window.fetchSessionOpsForSession(currentSessionKey);
+            }
         }
         else if (typeof viewEditData !== 'undefined' && !viewEditData.classList.contains('hidden')) {
             if (typeof window.fetchStaffData === 'function') window.fetchStaffData();
