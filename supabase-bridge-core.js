@@ -609,3 +609,65 @@ export function parseImageDataUrl(rawUrl) {
     if (!base64) return null;
     return { mime, base64 };
 }
+
+/**
+ * Normalizes an email address and checks case-insensitive membership in an array.
+ */
+export function hasEmailMatch(list, email) {
+    const target = String(email || '').trim().toLowerCase();
+    if (!target || !Array.isArray(list)) return false;
+    return list.some((entry) => String(entry || '').trim().toLowerCase() === target);
+}
+
+/**
+ * Extracts a normalized `YYYY-MM-DD` date string from a slot key like
+ * `"09.12.2026 | 10:00 AM"` or `"09-12-26 | 02:00 PM"`. Returns `null` if invalid.
+ */
+export function parseSlotKeyToIsoDate(slotKey) {
+    if (typeof slotKey !== 'string') return null;
+    const datePart = slotKey.split('|')[0].trim();
+    const parts = datePart.split(/[.\-/]/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length !== 3) return null;
+
+    let d;
+    let m;
+    let y;
+    if (parts[0].length === 4) {
+        y = Number(parts[0]);
+        m = Number(parts[1]);
+        d = Number(parts[2]);
+    } else {
+        d = Number(parts[0]);
+        m = Number(parts[1]);
+        y = Number(parts[2]);
+        if (y > 0 && y < 100) y += 2000;
+    }
+
+    if (!Number.isInteger(d) || !Number.isInteger(m) || !Number.isInteger(y)) return null;
+    if (m < 1 || m > 12 || d < 1 || d > 31 || y < 1900) return null;
+
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/**
+ * Returns sorted slot keys strictly earlier than `cutoffYmd` (`YYYY-MM-DD`).
+ * When `skipWithAttendance` is true (default), preserves slots with recorded attendance or lock.
+ */
+export function findPreviousSlotKeys(slotsMap, cutoffYmd, { skipWithAttendance = true } = {}) {
+    if (!slotsMap || typeof slotsMap !== 'object' || !/^\d{4}-\d{2}-\d{2}$/.test(String(cutoffYmd || ''))) {
+        return [];
+    }
+    const matches = [];
+    for (const [key, slot] of Object.entries(slotsMap)) {
+        const slotYmd = parseSlotKeyToIsoDate(key);
+        if (!slotYmd || slotYmd >= cutoffYmd) continue;
+        if (skipWithAttendance && ((Array.isArray(slot?.attendance) && slot.attendance.length > 0) || Boolean(slot?.attendanceLocked))) {
+            continue;
+        }
+        matches.push({ key, slotYmd });
+    }
+    matches.sort((a, b) => a.slotYmd.localeCompare(b.slotYmd) || a.key.localeCompare(b.key));
+    return matches.map((item) => item.key);
+}

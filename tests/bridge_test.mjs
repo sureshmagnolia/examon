@@ -16,7 +16,10 @@ import {
     buildRowPayload,
     createAuthStorageAdapter,
     computeContainFitRect,
-    parseImageDataUrl
+    parseImageDataUrl,
+    hasEmailMatch,
+    parseSlotKeyToIsoDate,
+    findPreviousSlotKeys
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -458,4 +461,39 @@ test('api/college-logo serves fallback emblem PNG when Supabase is not configure
         if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
         if (prevKey !== undefined) process.env.SUPABASE_SECRET_KEY = prevKey;
     }
+});
+
+test('parseSlotKeyToIsoDate, findPreviousSlotKeys, and hasEmailMatch support bulk previous-slot cleanup and case-insensitive attendance', () => {
+    assert.equal(parseSlotKeyToIsoDate('09.12.2026 | 10:00 AM'), '2026-12-09');
+    assert.equal(parseSlotKeyToIsoDate('01-12-25 | 02:00 PM'), '2025-12-01');
+    assert.equal(parseSlotKeyToIsoDate('31.02.2026 | 10:00 AM'), null);
+
+    const slots = {
+        '01.12.2026 | 10:00 AM': { assigned: ['a@gvc.edu'] },
+        '05.12.2026 | 10:00 AM': { assigned: ['a@gvc.edu'], attendance: ['a@gvc.edu'] },
+        '06.12.2026 | 02:00 PM': { assigned: [], attendance: [], attendanceLocked: true },
+        '07.12.2026 | 10:00 AM': { assigned: ['b@gvc.edu'], attendance: [] },
+        '09.12.2026 | 10:00 AM': { assigned: ['c@gvc.edu'] },
+        '15.12.2026 | 10:00 AM': { assigned: ['d@gvc.edu'] }
+    };
+
+    assert.deepEqual(
+        findPreviousSlotKeys(slots, '2026-12-09', { skipWithAttendance: true }),
+        ['01.12.2026 | 10:00 AM', '07.12.2026 | 10:00 AM']
+    );
+    assert.deepEqual(
+        findPreviousSlotKeys(slots, '2026-12-09', { skipWithAttendance: false }),
+        [
+            '01.12.2026 | 10:00 AM',
+            '05.12.2026 | 10:00 AM',
+            '06.12.2026 | 02:00 PM',
+            '07.12.2026 | 10:00 AM'
+        ]
+    );
+
+    assert.equal(hasEmailMatch(['Faculty@College.Edu'], ' faculty@college.edu '), true);
+    assert.equal(hasEmailMatch(['other@college.edu'], 'faculty@college.edu'), false);
+
+    const invigSrc = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.js'), 'utf8');
+    assert.match(invigSrc, /\bdeleteDoc\b.*from\s+["']\.\/supabase-bridge\.js["']/s);
 });

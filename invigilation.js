@@ -1,8 +1,9 @@
 import {
     getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged,
-    getFirestore, doc, getDoc, setDoc, updateDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
+    getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
     initializeAppCheck, ReCaptchaV3Provider, getApp
 } from "./supabase-bridge.js";
+import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch } from "./supabase-bridge-core.js";
 
 // --- INITIALIZE APP CHECK ---
 const app = getApp(); 
@@ -96,6 +97,13 @@ let collegeName = 'Loading College...';
 let collegeSettings = {};
 let designationsConfig = {};
 let rolesConfig = {};
+let allowEmptySlotsSyncUntil = 0;
+
+function findStaffByEmail(email) {
+    const norm = String(email || '').trim().toLowerCase();
+    if (!norm) return null;
+    return staffData.find(s => String(s?.email || '').trim().toLowerCase() === norm) || null;
+}
 
 function getStoredCollegeLogo() {
     if (collegeData && typeof collegeData.examCollegeLogo === 'string' && collegeData.examCollegeLogo.trim()) {
@@ -524,7 +532,7 @@ function setupLiveSync(collegeId, mode) {
               return;
           }
 
-          if (newKeyCount > 0) {
+          if (newKeyCount > 0 || (shardCount === 0 && Date.now() <= allowEmptySlotsSyncUntil)) {
               invigilationSlots = newSlots;
               localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
               refreshSlotsUI();
@@ -718,9 +726,10 @@ function applyCollegeConfig(data, mode, triggerRender) {
     rolesConfig = { ...DEFAULT_ROLES, ...savedRoles };
     googleScriptUrl = collegeData.invigGoogleScriptUrl || "";
     window.googleScriptUrl = googleScriptUrl;
-    if (googleScriptUrl) {
-        try { localStorage.setItem('invigGoogleScriptUrl', googleScriptUrl); } catch (e) {}
-    }
+    try {
+        if (googleScriptUrl) localStorage.setItem('invigGoogleScriptUrl', googleScriptUrl);
+        else localStorage.removeItem('invigGoogleScriptUrl');
+    } catch (e) {}
     departmentsConfig = JSON.parse(collegeData.invigDepartments || JSON.stringify(DEFAULT_DEPARTMENTS));
     
     const vacConfig = JSON.parse(collegeData.invigVacationConfig || '{}');
@@ -841,7 +850,7 @@ function getDutiesDoneCount(email, referenceDate = null) {
 
         // Filter by Academic Year (Ignore old duties)
         if (dateObj < acYear.start || dateObj > acYear.end) return;
-        if (slot.attendance && slot.attendance.includes(email)) {
+        if (hasEmailMatch(slot.attendance, email)) {
             count++;
         }
     });
@@ -851,7 +860,7 @@ function getDutiesDoneCount(email, referenceDate = null) {
 // Returns an object: { "Chief Superintendent": 3, "Senior Asst. Superintendent": 5, "Regular": 7 }
 function getDutiesDoneByRole(email, referenceDate = null) {
     const acYear = getAcademicYearForDate(referenceDate || new Date());
-    const staff = staffData.find(s => s.email === email);
+    const staff = findStaffByEmail(email);
     const breakdown = {};
 
     Object.keys(invigilationSlots).forEach(key => {
@@ -859,7 +868,7 @@ function getDutiesDoneByRole(email, referenceDate = null) {
         const dateObj = parseDate(key);
 
         if (dateObj < acYear.start || dateObj > acYear.end) return;
-        if (!slot.attendance || !slot.attendance.includes(email)) return;
+        if (!hasEmailMatch(slot.attendance, email)) return;
 
         // Find which role this person held on THIS specific slot date
         let roleName = "Regular";
@@ -895,9 +904,9 @@ function getVacationDutiesDoneCount(email, referenceDate = null) {
         if (isDateInVacation(dateObj) || isExtraDutyDate) {
 
             // Check if attended (or assigned if no attendance data yet)
-            if (slot.attendance && slot.attendance.length > 0) {
-                if (slot.attendance.includes(email)) count++;
-            } else if (slot.assigned.includes(email)) {
+            if (Array.isArray(slot.attendance)) {
+                if (hasEmailMatch(slot.attendance, email)) count++;
+            } else if (hasEmailMatch(slot.assigned, email)) {
                 count++;
             }
         }
@@ -2034,7 +2043,7 @@ function renderStaffCalendar(myEmail) {
                 const isPostedByMe = !isPast && slot.exchangeRequests && slot.exchangeRequests.includes(myEmail);
                 const isMarketAvailable = !isPast && slot.exchangeRequests && slot.exchangeRequests.length > 0 && !isAssigned;
                 const isAdminLocked = slot.isAdminLocked || false;
-                const isCompleted = (slot.attendance && slot.attendance.includes(myEmail)) || (isAssigned && isPast);
+                const isCompleted = hasEmailMatch(slot.attendance, myEmail) || (isAssigned && isPast);
 
                 let badgeClass = "bg-gradient-to-br from-green-50 to-green-100 text-green-800 border-green-200";
                 let icon = "🟢";
@@ -2584,6 +2593,10 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
             } catch (e) { return "unknown"; }
         }
 
+        if (Object.keys(localSlots).length === 0) {
+            allowEmptySlotsSyncUntil = Date.now() + 8000;
+        }
+
         if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
             // --- OPTIMIZED SURGICAL SHARD UPDATE ---
             const batch = writeBatch(db);
@@ -2718,6 +2731,9 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null) {
                 await chunkBatch.commit();
             }
         }
+        try {
+            localStorage.setItem('examInvigilationSlots', JSON.stringify(localSlots));
+        } catch (_) {}
         updateSyncStatus("Synced", "success");
         if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
         return true;
@@ -2910,17 +2926,170 @@ window.deleteSlot = async function (key) {
     // 2. Delete from local object
     if (invigilationSlots[key]) {
         delete invigilationSlots[key];
+        localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
+        if (Object.keys(invigilationSlots).length === 0) {
+            allowEmptySlotsSyncUntil = Date.now() + 8000;
+        }
 
         // 3. Save to Cloud
         await syncSlotsToCloud(key); // FIX: Ensure slot deletion persists
 
-        // 4. Refresh Grid
+        // 4. Refresh UI
         renderSlotsGridAdmin();
+        populateAttendanceSessions();
+        renderAdminTodayStats();
 
         // 5. Log it
         if (typeof logActivity === 'function') logActivity("Slot Deleted", `Admin deleted slot: ${key}`);
     }
 }
+
+// --- BULK DELETE PREVIOUS SLOTS ---
+function getMatchingPreviousSlotsFromModal() {
+    const cutoffEl = document.getElementById('delete-prev-cutoff-date');
+    const skipAttEl = document.getElementById('delete-prev-skip-attendance');
+    const cutoffYmd = cutoffEl ? cutoffEl.value : '';
+    const skipWithAttendance = skipAttEl ? skipAttEl.checked : true;
+    return findPreviousSlotKeys(invigilationSlots, cutoffYmd, { skipWithAttendance });
+}
+
+window.refreshDeletePreviousSlotsPreview = function () {
+    const summaryEl = document.getElementById('delete-prev-summary');
+    const previewEl = document.getElementById('delete-prev-preview');
+    const execBtn = document.getElementById('btn-execute-delete-prev');
+    const cutoffEl = document.getElementById('delete-prev-cutoff-date');
+    const cutoffYmd = cutoffEl ? cutoffEl.value : '';
+
+    if (!cutoffYmd) {
+        if (summaryEl) summaryEl.textContent = 'Select a cutoff date above.';
+        if (previewEl) previewEl.innerHTML = '';
+        if (execBtn) execBtn.disabled = true;
+        return;
+    }
+
+    const keys = getMatchingPreviousSlotsFromModal();
+    const totalBeforeCutoff = findPreviousSlotKeys(invigilationSlots, cutoffYmd, { skipWithAttendance: false }).length;
+    const protectedCount = Math.max(0, totalBeforeCutoff - keys.length);
+
+    if (summaryEl) {
+        summaryEl.textContent = `${keys.length} slot(s) selected for deletion` +
+            (protectedCount > 0 ? ` (${protectedCount} with saved attendance protected)` : '');
+    }
+    if (execBtn) execBtn.disabled = keys.length === 0;
+
+    if (previewEl) {
+        if (keys.length === 0) {
+            previewEl.innerHTML = '<div class="text-gray-400 italic py-2 text-center">No matching previous slots found before this date.</div>';
+        } else {
+            const shown = keys.slice(0, 60);
+            let listHtml = shown.map(k => {
+                const s = invigilationSlots[k] || {};
+                const assignedCount = Array.isArray(s.assigned) ? s.assigned.length : 0;
+                const attCount = Array.isArray(s.attendance) ? s.attendance.length : 0;
+                return `<div class="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-gray-200">
+                    <span class="font-semibold text-gray-800">${k}</span>
+                    <span class="text-[10px] text-gray-500">Staff: ${assignedCount}${attCount > 0 ? ` • Att: ${attCount}` : ''}</span>
+                </div>`;
+            }).join('');
+            if (keys.length > shown.length) {
+                listHtml += `<div class="text-[10px] text-gray-500 italic text-center pt-1">+ ${keys.length - shown.length} more slot(s)...</div>`;
+            }
+            previewEl.innerHTML = listHtml;
+        }
+    }
+};
+
+window.openDeletePreviousSlotsModal = function () {
+    const cutoffEl = document.getElementById('delete-prev-cutoff-date');
+    const skipAttEl = document.getElementById('delete-prev-skip-attendance');
+    if (cutoffEl && !cutoffEl.value) {
+        cutoffEl.value = getIsoDateLocal();
+    }
+    if (skipAttEl) skipAttEl.checked = true;
+    window.refreshDeletePreviousSlotsPreview();
+    window.openModal('delete-previous-slots-modal');
+};
+
+window.executeDeletePreviousSlots = async function () {
+    const keysToDelete = getMatchingPreviousSlotsFromModal();
+    if (keysToDelete.length === 0) {
+        return await UiModal.alert('No matching previous slots found to delete.');
+    }
+
+    const cutoffEl = document.getElementById('delete-prev-cutoff-date');
+    const cutoffYmd = cutoffEl ? cutoffEl.value : '';
+    if (!await UiModal.confirm(`⚠️ Delete ${keysToDelete.length} previous slot(s) before ${cutoffYmd}?\n\nThis will permanently remove them from this college's cloud database.`)) {
+        return;
+    }
+
+    const execBtn = document.getElementById('btn-execute-delete-prev');
+    const originalLabel = execBtn ? execBtn.textContent : 'Delete Matching Slots';
+    if (execBtn) {
+        execBtn.disabled = true;
+        execBtn.textContent = 'Deleting...';
+    }
+
+    const previousSnapshot = { ...invigilationSlots };
+    try {
+        const affectedShards = new Set();
+        keysToDelete.forEach(k => {
+            const iso = parseSlotKeyToIsoDate(k);
+            if (iso) affectedShards.add(iso);
+            delete invigilationSlots[k];
+        });
+
+        if (Object.keys(invigilationSlots).length === 0) {
+            allowEmptySlotsSyncUntil = Date.now() + 8000;
+        }
+
+        const remainingByShard = {};
+        Object.keys(invigilationSlots).forEach(k => {
+            const iso = parseSlotKeyToIsoDate(k) || 'unknown';
+            if (!affectedShards.has(iso)) return;
+            if (!remainingByShard[iso]) remainingByShard[iso] = {};
+            remainingByShard[iso][k] = invigilationSlots[k];
+        });
+
+        const shardIds = Array.from(affectedShards);
+        for (let i = 0; i < shardIds.length; i += 450) {
+            const batch = writeBatch(db);
+            const slice = shardIds.slice(i, i + 450);
+            slice.forEach(sid => {
+                const shardRef = doc(db, 'colleges', currentCollegeId, 'slots_daily', sid);
+                const left = remainingByShard[sid];
+                if (left && Object.keys(left).length > 0) {
+                    batch.set(shardRef, { data: JSON.stringify(left), lastUpdated: serverTimestamp() });
+                } else {
+                    batch.delete(shardRef);
+                }
+            });
+            await batch.commit();
+        }
+
+        localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
+        window.closeModal('delete-previous-slots-modal');
+        renderSlotsGridAdmin();
+        populateAttendanceSessions();
+        renderAdminTodayStats();
+        renderStaffTable();
+
+        if (typeof logActivity === 'function') {
+            logActivity('Bulk Slot Cleanup', `Admin deleted ${keysToDelete.length} previous slot(s) before ${cutoffYmd}.`);
+        }
+        if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
+        await UiModal.alert(`✅ Deleted ${keysToDelete.length} previous slot(s) cleanly.`);
+    } catch (e) {
+        invigilationSlots = previousSnapshot;
+        localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
+        console.error('Bulk slot deletion failed:', e);
+        await UiModal.alert('❌ Failed to delete previous slots: ' + e.message);
+    } finally {
+        if (execBtn) {
+            execBtn.disabled = false;
+            execBtn.textContent = originalLabel;
+        }
+    }
+};
 
 
 // --- MISSING HELPER FUNCTIONS ---
@@ -4422,10 +4591,14 @@ function populateAttendanceSessions() {
 
     // Sort Sessions: Latest Date/Time First (Descending)
     const sortedKeys = Object.keys(invigilationSlots)
-        // 🛡️ FILTER: Hide ghost data & sessions without invigilators
+        // 🛡️ FILTER: Include sessions with assigned staff, recorded attendance, or saved supervision
         .filter(k => {
             const slot = invigilationSlots[k];
-            return !slot.isHidden && slot.assigned && slot.assigned.length > 0;
+            if (!slot || slot.isHidden) return false;
+            const hasAssigned = Array.isArray(slot.assigned) && slot.assigned.length > 0;
+            const hasAttendance = Array.isArray(slot.attendance);
+            const hasSupervision = Boolean(slot.supervision && (slot.supervision.cs || slot.supervision.sas));
+            return hasAssigned || hasAttendance || hasSupervision;
         })
         .sort((a, b) => {
             // Normalize dates to prevent sort failure on hyphens/slashes
@@ -4437,8 +4610,8 @@ function populateAttendanceSessions() {
 
     sortedKeys.forEach(key => {
         const slot = invigilationSlots[key];
-        // Add checkmark if attendance has been marked (array exists and not empty)
-        const mark = (slot.attendance && slot.attendance.length > 0) ? "✅ " : "";
+        // Add checkmark if attendance has been explicitly saved or locked
+        const mark = (Array.isArray(slot.attendance) || slot.attendanceLocked) ? "✅ " : "";
 
         const opt = document.createElement('option');
         opt.value = key;
@@ -4532,14 +4705,14 @@ window.loadSessionAttendance = function () {
 
     // --- POPULATE SEARCH INPUTS ---
     if (currentCS) {
-        const s = staffData.find(st => st.email === currentCS);
+        const s = findStaffByEmail(currentCS);
         if (s) {
             document.getElementById('att-cs-search').value = s.name;
             document.getElementById('att-cs-email').value = s.email;
         }
     }
     if (currentSAS) {
-        const s = staffData.find(st => st.email === currentSAS);
+        const s = findStaffByEmail(currentSAS);
         if (s) {
             document.getElementById('att-sas-search').value = s.name;
             document.getElementById('att-sas-email').value = s.email;
@@ -4547,11 +4720,14 @@ window.loadSessionAttendance = function () {
     }
 
     // --- 2. ATTENDANCE LIST ---
-    let presentSet = new Set(slot.attendance && slot.attendance.length > 0 ? slot.attendance : (slot.assigned || []));
+    const hasExplicitAttendance = Array.isArray(slot.attendance);
+    let presentSet = new Set(hasExplicitAttendance ? slot.attendance : (slot.assigned || []));
 
-    // Auto-Mark CS/SAS as Present
-    if (currentCS && !presentSet.has(currentCS)) presentSet.add(currentCS);
-    if (currentSAS && !presentSet.has(currentSAS)) presentSet.add(currentSAS);
+    // Auto-Mark CS/SAS as Present only when loading an unmarked session for the first time
+    if (!hasExplicitAttendance) {
+        if (currentCS && !hasEmailMatch(Array.from(presentSet), currentCS)) presentSet.add(currentCS);
+        if (currentSAS && !hasEmailMatch(Array.from(presentSet), currentSAS)) presentSet.add(currentSAS);
+    }
 
     presentSet.forEach(email => {
         addAttendanceRow(email, isLocked);
@@ -4595,7 +4771,7 @@ window.loadSessionAttendance = function () {
 }
 
 function addAttendanceRow(email, isLocked) {
-    const s = staffData.find(st => st.email === email);
+    const s = findStaffByEmail(email);
     if (!s) return;
 
     const div = document.createElement('div');
@@ -4640,9 +4816,9 @@ window.addSubstituteToAttendance = function () {
 
     const email = currentSubstituteCandidate.email;
 
-    // Check duplicates
+    // Check duplicates case-insensitively
     const existing = Array.from(document.querySelectorAll('.att-chk')).map(c => c.value);
-    if (existing.includes(email)) {
+    if (hasEmailMatch(existing, email)) {
         return UiModal.alert("This person is already in the attendance list.");
     }
 
@@ -5667,12 +5843,12 @@ window.openCompletedDutiesModal = function (email) {
         // Filter by Academic Year
         if (dateObj < acYear.start || dateObj > acYear.end) return;
 
-        if (slot.attendance && slot.attendance.includes(email)) {
+        if (hasEmailMatch(slot.attendance, email)) {
             // Determine Role
             let role = "Invigilator";
             if (slot.supervision) {
-                if (slot.supervision.cs === email) role = "Chief Supt.";
-                else if (slot.supervision.sas === email) role = "Senior Asst.";
+                if (String(slot.supervision.cs || '').trim().toLowerCase() === String(email || '').trim().toLowerCase()) role = "Chief Supt.";
+                else if (String(slot.supervision.sas || '').trim().toLowerCase() === String(email || '').trim().toLowerCase()) role = "Senior Asst.";
             }
             history.push({ key, role, dateObj });
         }
@@ -8101,14 +8277,40 @@ window.restoreInvigilationCloudData = async function(rawBackup, mode, showPrompt
         invigilationSlots = d.invigilationSlots || {};
         advanceUnavailability = d.advanceUnavailability || {};
 
-        if (d.rolesConfig) localStorage.setItem('invigRoles', JSON.stringify(d.rolesConfig));
-        if (d.designationsConfig) localStorage.setItem('invigDesignations', JSON.stringify(d.designationsConfig));
-        if (d.departmentsConfig) localStorage.setItem('invigDepartments', JSON.stringify(d.departmentsConfig));
-        if (d.globalDutyTarget !== undefined) localStorage.setItem('invigGlobalTarget', d.globalDutyTarget);
-        if (d.guestGlobalTarget !== undefined) localStorage.setItem('invigGuestTarget', d.guestGlobalTarget);
-        if (d.vacationDutyTarget !== undefined) localStorage.setItem('invigVacationTarget', d.vacationDutyTarget);
-        if (d.vacationDutyDates !== undefined) localStorage.setItem('invigVacationDutyDates', JSON.stringify(d.vacationDutyDates));
-        if (d.googleScriptUrl !== undefined) localStorage.setItem('invigGoogleScriptUrl', d.googleScriptUrl);
+        if (d.rolesConfig) {
+            rolesConfig = d.rolesConfig;
+            localStorage.setItem('invigRoles', JSON.stringify(d.rolesConfig));
+        }
+        if (d.designationsConfig) {
+            designationsConfig = d.designationsConfig;
+            localStorage.setItem('invigDesignations', JSON.stringify(d.designationsConfig));
+        }
+        if (d.departmentsConfig) {
+            departmentsConfig = d.departmentsConfig;
+            localStorage.setItem('invigDepartments', JSON.stringify(d.departmentsConfig));
+        }
+        if (d.globalDutyTarget !== undefined) {
+            globalDutyTarget = parseInt(d.globalDutyTarget) || 0;
+            localStorage.setItem('invigGlobalTarget', globalDutyTarget);
+        }
+        if (d.guestGlobalTarget !== undefined) {
+            guestGlobalTarget = parseInt(d.guestGlobalTarget) || 0;
+            localStorage.setItem('invigGuestTarget', guestGlobalTarget);
+        }
+        if (d.vacationDutyTarget !== undefined) {
+            vacationDutyTarget = parseInt(d.vacationDutyTarget) || 0;
+            localStorage.setItem('invigVacationTarget', vacationDutyTarget);
+        }
+        if (d.vacationDutyDates !== undefined) {
+            window.vacationDutyDates = Array.isArray(d.vacationDutyDates) ? d.vacationDutyDates : [];
+            localStorage.setItem('invigVacationDutyDates', JSON.stringify(d.vacationDutyDates));
+        }
+        if (d.googleScriptUrl !== undefined) {
+            googleScriptUrl = String(d.googleScriptUrl || '').trim();
+            window.googleScriptUrl = googleScriptUrl;
+            if (googleScriptUrl) localStorage.setItem('invigGoogleScriptUrl', googleScriptUrl);
+            else localStorage.removeItem('invigGoogleScriptUrl');
+        }
 
     } else if (mode === '2') {
         // --- SMART MERGE (PEOPLE PRESERVATION) ---
@@ -8224,6 +8426,45 @@ window.restoreInvigilationCloudData = async function(rawBackup, mode, showPrompt
 
     // Save Slots using Sharded Logic
     await syncSlotsToCloud(mode === '1' ? "SYSTEM_WIPE" : "FORCE_OVERWRITE");
+
+    // Persist restored config, staff list, access emails & unavailability to Supabase
+    if (currentCollegeId) {
+        if (mode === '1') {
+            const collegeRef = doc(db, 'colleges', currentCollegeId);
+            const staffRef = doc(db, 'colleges', currentCollegeId, 'system_data', 'staff');
+            const slotsRef = doc(db, 'colleges', currentCollegeId, 'system_data', 'slots');
+
+            const restoredEmails = Array.from(new Set(
+                (Array.isArray(staffData) ? staffData : [])
+                    .filter(s => s && s.email && s.status !== 'archived' && String(s.email).includes('@'))
+                    .map(s => String(s.email).trim().toLowerCase())
+            ));
+            const existingAccess = Array.isArray(collegeData?.staffAccessList) ? collegeData.staffAccessList : [];
+            const mergedAccess = Array.from(new Set([
+                ...existingAccess.map(e => String(e || '').trim().toLowerCase()).filter(Boolean),
+                ...restoredEmails
+            ]));
+
+            const collegePatch = {
+                examStaffData: JSON.stringify(staffData),
+                invigAdvanceUnavailability: JSON.stringify(advanceUnavailability),
+                invigRoles: JSON.stringify(rolesConfig || {}),
+                invigDesignations: JSON.stringify(designationsConfig || DEFAULT_DESIGNATIONS),
+                invigDepartments: JSON.stringify(departmentsConfig || []),
+                invigGlobalTarget: globalDutyTarget,
+                invigGuestTarget: guestGlobalTarget,
+                invigVacationTarget: vacationDutyTarget,
+                invigVacationDutyDates: Array.isArray(window.vacationDutyDates) ? window.vacationDutyDates.join(',') : '',
+                invigGoogleScriptUrl: googleScriptUrl || '',
+                staffAccessList: mergedAccess
+            };
+            await updateDoc(collegeRef, collegePatch);
+            await setDoc(staffRef, { examStaffData: JSON.stringify(staffData), lastUpdated: new Date().toISOString() }, { merge: true });
+            await setDoc(slotsRef, { invigAdvanceUnavailability: JSON.stringify(advanceUnavailability) }, { merge: true });
+        } else if (mode === '2') {
+            await saveAdvanceUnavailability('FORCE_OVERWRITE');
+        }
+    }
 };
 
 window.handleMasterRestore = function (input) {
@@ -8463,9 +8704,9 @@ document.getElementById('btn-att-merge').addEventListener('click', async () => {
         if (!slot.attendance) slot.attendance = [];
         if (!slot.supervision) slot.supervision = { cs: "", sas: "" };
 
-        // Add unique emails
+        // Add unique emails case-insensitively
         batch.attendance.forEach(email => {
-            if (!slot.attendance.includes(email)) {
+            if (!hasEmailMatch(slot.attendance, email)) {
                 slot.attendance.push(email);
                 updatedCount++;
             }
@@ -9040,17 +9281,18 @@ function setupSearchHandler(inputId, resultsId, hiddenId, excludeCurrentList) {
 
                     // 3. AUTO-SWAP: Remove Old & Add New
                     if (inputId === 'att-cs-search' || inputId === 'att-sas-search') {
-                        // A. Remove Previous Supervisor (Using the captured oldEmail)
-                        if (oldEmail && oldEmail !== s.email) {
-                            const oldCheckbox = document.querySelector(`.att-chk[value="${oldEmail}"]`);
+                        // A. Remove Previous Supervisor (case-insensitive)
+                        if (oldEmail && oldEmail.toLowerCase() !== s.email.toLowerCase()) {
+                            const oldCheckbox = Array.from(document.querySelectorAll('.att-chk'))
+                                .find(c => c.value.toLowerCase() === oldEmail.toLowerCase());
                             if (oldCheckbox) {
                                 oldCheckbox.closest('.group').remove();
                             }
                         }
 
-                        // B. Add New Supervisor (Check duplicates)
+                        // B. Add New Supervisor (Check duplicates case-insensitively)
                         const existing = Array.from(document.querySelectorAll('.att-chk')).map(c => c.value);
-                        if (!existing.includes(s.email)) {
+                        if (!hasEmailMatch(existing, s.email)) {
                             if (typeof addAttendanceRow === 'function') {
                                 addAttendanceRow(s.email);
                             }
@@ -11337,7 +11579,7 @@ window.generateVacationReport = function() {
             const dateObj = parseDate(key);
             
             // Check Range & Attendance
-            if (dateObj >= startDate && dateObj <= endDate && slot.attendance && slot.attendance.includes(staff.email)) {
+            if (dateObj >= startDate && dateObj <= endDate && hasEmailMatch(slot.attendance, staff.email)) {
                 // Determine Session
                 const [dStr, tStr] = key.split(' | ');
                 const isAN = (tStr.includes("PM") || tStr.startsWith("12:") || tStr.startsWith("12."));
@@ -11912,7 +12154,7 @@ window.downloadAttendancePDF = async function () {
 
         slot.attendance.forEach(email => {
             if (!facultyMap.has(email)) {
-                const staff = staffData.find(s => s.email === email);
+                const staff = findStaffByEmail(email);
                 facultyMap.set(email, {
                     name: staff ? staff.name : getNameFromEmail(email),
                     dept: staff ? staff.dept : "N/A",
@@ -12015,7 +12257,7 @@ window.downloadVacationPDF = function() {
             const dateObj = parseDate(key);
             
             // Check Range & Attendance
-            if (dateObj >= startDate && dateObj <= endDate && slot.attendance && slot.attendance.includes(staff.email)) {
+            if (dateObj >= startDate && dateObj <= endDate && hasEmailMatch(slot.attendance, staff.email)) {
                 const [dStr, tStr] = key.split(' | ');
                 const isAN = (tStr.includes("PM") || tStr.startsWith("12:") || tStr.startsWith("12."));
                 const sessCode = isAN ? "AN" : "FN";
@@ -12208,7 +12450,7 @@ window.downloadVacationCertificates = async function() {
             const slot = invigilationSlots[key];
             const dateObj = parseDate(key);
             
-            if (dateObj >= startDate && dateObj <= endDate && slot.attendance && slot.attendance.includes(staff.email)) {
+            if (dateObj >= startDate && dateObj <= endDate && hasEmailMatch(slot.attendance, staff.email)) {
                 const dateKey = dateObj.toDateString();
                 if (!dutyDates.some(d => d.toDateString() === dateKey)) {
                     dutyDates.push(dateObj);
@@ -13635,7 +13877,7 @@ window.printAttendanceReport = function () {
 
         slot.attendance.forEach(email => {
             if (!facultyMap.has(email)) {
-                const staff = staffData.find(s => s.email === email);
+                const staff = findStaffByEmail(email);
                 facultyMap.set(email, {
                     name: staff ? staff.name : getNameFromEmail(email),
                     dept: staff ? staff.dept : "N/A",
@@ -14501,7 +14743,7 @@ window.downloadInvigilationCertificate = async function() {
     
     Object.keys(invigilationSlots).forEach(key => {
         const slot = invigilationSlots[key];
-        if (slot.attendance && slot.attendance.includes(me.email)) {
+        if (hasEmailMatch(slot.attendance, me.email)) {
             const dateObj = parseDate(key);
             const acYear = getAcademicYearForDate(dateObj);
             if (!yearsMap[acYear.label]) {
@@ -14569,7 +14811,7 @@ window.generateCertificateForAY = async function(acYear) {
         const slot = invigilationSlots[key];
         const dateObj = parseDate(key);
         if (dateObj >= acYear.start && dateObj <= acYear.end) {
-            if (slot.attendance && slot.attendance.includes(me.email)) {
+            if (hasEmailMatch(slot.attendance, me.email)) {
                 const [d, t] = key.split(' | ');
                 const session = (t.includes('PM') || t.startsWith('12:')) ? 'AN' : 'FN';
                 completedSessions.push({
