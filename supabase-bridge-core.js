@@ -800,3 +800,27 @@ export function applyCollectionRealtimePayloads(rowsMap, info, payloads = [], co
         rows: applyQueryConstraints(Array.from(rowsMap.values()), constraints)
     };
 }
+
+/**
+ * Computes which General Unavailability (OD/DL/Leave) controls belong in the
+ * sub-modal so scheduled slots aren't duplicated unless already advance-marked.
+ */
+export function getGeneralUnavailabilityOptions({
+    hasScheduledFN = false,
+    hasScheduledAN = false,
+    fnUnavail = false,
+    anUnavail = false,
+    bothUnavail = false
+} = {}) {
+    const showFN = !hasScheduledFN || Boolean(fnUnavail);
+    const showAN = !hasScheduledAN || Boolean(anUnavail);
+    const showWholeDay = true;
+    const activeCount = bothUnavail ? 2 : ((fnUnavail ? 1 : 0) + (anUnavail ? 1 : 0));
+    let statusLabel = '';
+    if (bothUnavail) statusLabel = 'Whole Day Marked';
+    else if (fnUnavail && !hasScheduledFN) statusLabel = 'FN Marked';
+    else if (anUnavail && !hasScheduledAN) statusLabel = 'AN Marked';
+    else if (activeCount > 0) statusLabel = `${activeCount} Marked`;
+
+    return { showFN, showAN, showWholeDay, activeCount, statusLabel };
+}

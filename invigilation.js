@@ -3,7 +3,7 @@ import {
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
     initializeAppCheck, ReCaptchaV3Provider, getApp
 } from "./supabase-bridge.js";
-import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists } from "./supabase-bridge-core.js";
+import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists, getGeneralUnavailabilityOptions } from "./supabase-bridge-core.js";
 
 // --- INITIALIZE APP CHECK ---
 const app = getApp(); 
@@ -2388,11 +2388,13 @@ window.openDayDetail = function (dateStr, email) {
     if (isPast) restrictLabel = "(Past Date - Locked)";
     if (isTooFar) restrictLabel = "(>3 Months - Locked)";
 
-    // TRACK ASSIGNMENTS & ADMIN LOCKS
+    // TRACK ASSIGNMENTS, SCHEDULED SESSIONS & ADMIN LOCKS
     let isAssignedFN = false;
     let isAssignedAN = false;
     let adminLockFN = false;
     let adminLockAN = false;
+    let hasScheduledFN = false;
+    let hasScheduledAN = false;
 
     // 2. RENDER EXAM SESSIONS
     const sessions = Object.keys(invigilationSlots).filter(k => k.startsWith(dateStr));
@@ -2415,13 +2417,14 @@ window.openDayDetail = function (dateStr, email) {
             const isAN = (t.includes("PM") || t.startsWith("12:") || t.startsWith("12."));
             const sessLabel = isAN ? "AFTERNOON (AN)" : "FORENOON (FN)";
 
-            if (isAssigned) {
-                if (isAN) isAssignedAN = true;
-                else isAssignedFN = true;
-            }
-            if (isAdminLocked) {
-                if (isAN) adminLockAN = true;
-                else adminLockFN = true;
+            if (isAN) {
+                hasScheduledAN = true;
+                if (isAssigned) isAssignedAN = true;
+                if (isAdminLocked) adminLockAN = true;
+            } else {
+                hasScheduledFN = true;
+                if (isAssigned) isAssignedFN = true;
+                if (isAdminLocked) adminLockFN = true;
             }
 
             // --- MODERN MOBILE CARDS ---
@@ -2503,20 +2506,20 @@ window.openDayDetail = function (dateStr, email) {
                         <a href="tel:${phone}" class="p-1.5 text-green-600 bg-green-50 rounded-full border border-green-100 active:bg-green-100 transition-colors"><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"></path></svg></a>
                         <a href="https://wa.me/91${phone}" target="_blank" class="p-1.5 text-emerald-600 bg-emerald-50 rounded-full border border-emerald-100 active:bg-emerald-100 transition-colors"><svg class="w-3 h-3 fill-current" viewBox="0 0 24 24"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.438 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg></a>
                     </div>` : '';
-                return `<div class="flex justify-between items-center gap-2 bg-white/60 p-2 rounded-lg border border-white/50 mb-1"><div class="flex items-center gap-1.5 min-w-0 flex-1"><span class="text-xs shrink-0">${statusIcon}</span><span class="text-[11px] font-bold text-gray-700 truncate">${escapeHtml(s.name)}</span>${deptBadgeHtml}</div>${contactBtns}</div>`;
+                return `<div class="flex justify-between items-center gap-2 bg-white/70 px-2 py-1.5 rounded-lg border border-gray-100/80"><div class="flex items-center gap-1.5 min-w-0 flex-1"><span class="text-xs shrink-0">${statusIcon}</span><span class="text-[11px] font-bold text-gray-700 truncate">${escapeHtml(s.name)}</span>${deptBadgeHtml}</div>${contactBtns}</div>`;
             }).join('');
 
-            staffListHtml = `<div class="mt-3 pt-2 border-t border-gray-100/50"><div class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1.5 px-1">Current Team</div><div class="space-y-1 max-h-32 overflow-y-auto custom-scroll">${listItems}</div></div>`;
+            staffListHtml = `<div class="mt-2.5 pt-2 border-t border-gray-100/70"><div class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1 px-0.5">Current Team</div><div class="space-y-1 max-h-48 sm:max-h-56 overflow-y-auto custom-scroll">${listItems}</div></div>`;
         }
 
         container.innerHTML += `
-            <div class="${cardBg} p-4 rounded-2xl border ${borderColor} shadow-sm transition-all duration-300">
-                <div class="flex justify-between items-start mb-3">
+            <div class="${cardBg} p-3 sm:p-3.5 rounded-2xl border ${borderColor} shadow-sm transition-all duration-300">
+                <div class="flex justify-between items-start mb-2">
                     <div class="min-w-0">
                         <h4 class="font-black text-gray-800 text-sm leading-tight mb-0.5">${sessLabel}</h4>
                         <p class="text-[10px] text-gray-500 font-medium">${key.split('|')[1]}</p>
                     </div>
-                    <div class="flex flex-col items-end gap-1.5">
+                    <div class="flex flex-col items-end gap-1">
                         ${cardStatus}
                         <span class="text-[10px] font-bold text-gray-400 bg-white/80 px-2 py-0.5 rounded border border-gray-100">${filled}/${slot.required} filled</span>
                     </div>
@@ -2525,13 +2528,19 @@ window.openDayDetail = function (dateStr, email) {
                 ${staffListHtml}
             </div>`;
         });    } else {
-        container.innerHTML = `<p class="text-gray-400 text-sm text-center py-4 bg-gray-50 rounded border border-gray-100 mb-4">No exam sessions scheduled.</p>`;
+        container.innerHTML = `<p class="text-gray-400 text-xs sm:text-sm text-center py-4 bg-gray-50 rounded-xl border border-gray-100">No exam sessions scheduled for this date.</p>`;
     }
 
-    // 3. ADVANCE / GENERAL UNAVAILABILITY SECTION
+    const generalUnavBtn = document.getElementById('day-detail-general-unav-btn');
+    const generalUnavBadge = document.getElementById('day-detail-general-unav-badge');
+
+    // 3. ADVANCE / GENERAL UNAVAILABILITY SECTION (Sub-modal button)
     if (isRestricted) {
+         if (generalUnavBtn) generalUnavBtn.classList.add('hidden');
+         if (generalUnavBadge) generalUnavBadge.classList.add('hidden');
+         window._pendingGeneralUnavState = null;
          let reasonMsg = isPast ? "Date in Past" : "Date > 3 Months ahead";
-         container.innerHTML += `<div class="mt-4 pt-4 border-t border-gray-200"><div class="bg-gray-100 p-3 rounded-lg border border-gray-200 text-center"><p class="text-xs text-gray-500 font-bold italic">🚫 Unavailability Editing Locked (${reasonMsg})</p></div></div>`;
+         container.innerHTML += `<div class="mt-2 pt-2 border-t border-gray-200"><div class="bg-gray-100 p-2.5 rounded-lg border border-gray-200 text-center"><p class="text-[11px] text-gray-500 font-bold italic">🚫 Unavailability Editing Locked (${reasonMsg})</p></div></div>`;
          window.openModal('day-detail-modal');
          return;
     }
@@ -2569,22 +2578,80 @@ window.openDayDetail = function (dateStr, email) {
         wholeDisabled = "";
     }
 
-    container.innerHTML += `
-        <div class="mt-4 pt-4 border-t border-gray-200">
-            <h4 class="text-xs font-bold text-indigo-900 uppercase mb-2 flex items-center gap-2"><span>🗓️</span> General Unavailability (OD/DL/Leave)</h4>
-            <div class="bg-indigo-50 p-3 rounded-lg border border-indigo-100">
-                <p class="text-[10px] text-gray-600 mb-3">Mark leave for sessions or the whole day.</p>
-                <div class="grid grid-cols-2 gap-2 mb-2">
-                    <button onclick="toggleAdvance('${dateStr}', '${email}', 'FN')" ${fnBtn.disabled} class="py-2 text-[10px] font-bold rounded border transition flex items-center justify-center gap-1 ${fnBtn.class}">${fnBtn.text}</button>
-                    <button onclick="toggleAdvance('${dateStr}', '${email}', 'AN')" ${anBtn.disabled} class="py-2 text-[10px] font-bold rounded border transition flex items-center justify-center gap-1 ${anBtn.class}">${anBtn.text}</button>
-                </div>
-                <button onclick="toggleWholeDay('${dateStr}', '${email}')" ${wholeDisabled} class="w-full py-2 text-xs font-bold rounded border transition flex items-center justify-center gap-2 ${wholeClass}">${wholeText}</button>
-            </div>
-        </div>
-    `;
+    const genOpts = getGeneralUnavailabilityOptions({
+        hasScheduledFN,
+        hasScheduledAN,
+        fnUnavail,
+        anUnavail,
+        bothUnavail
+    });
+
+    window._pendingGeneralUnavState = {
+        dateStr,
+        email,
+        hasScheduledFN,
+        hasScheduledAN,
+        fnBtn,
+        anBtn,
+        wholeBtn: { class: wholeClass, text: wholeText, disabled: wholeDisabled },
+        ...genOpts
+    };
+
+    if (generalUnavBtn) {
+        generalUnavBtn.classList.remove('hidden');
+        if (generalUnavBadge) {
+            if (genOpts.statusLabel) {
+                generalUnavBadge.textContent = genOpts.statusLabel;
+                generalUnavBadge.classList.remove('hidden');
+            } else {
+                generalUnavBadge.textContent = '';
+                generalUnavBadge.classList.add('hidden');
+            }
+        }
+    }
 
     window.openModal('day-detail-modal');
 }
+
+window.openGeneralUnavailModal = function () {
+    const state = window._pendingGeneralUnavState;
+    if (!state) return;
+
+    const subtitleEl = document.getElementById('general-unavail-subtitle');
+    const bodyEl = document.getElementById('general-unavail-body');
+    if (!bodyEl) return;
+
+    if (subtitleEl) {
+        subtitleEl.textContent = `${state.dateStr} • OD / DL / Leave`;
+    }
+
+    let helperText = 'Mark advance unavailability for a session or the whole day.';
+    if (state.hasScheduledFN && !state.hasScheduledAN) {
+        helperText = 'Forenoon (FN) is managed directly in the slot card. Mark leave for Afternoon (AN) or Whole Day below:';
+    } else if (state.hasScheduledAN && !state.hasScheduledFN) {
+        helperText = 'Afternoon (AN) is managed directly in the slot card. Mark leave for Forenoon (FN) or Whole Day below:';
+    } else if (state.hasScheduledFN && state.hasScheduledAN) {
+        helperText = 'Scheduled FN/AN slots can be marked unavailable above with reasons. Mark Whole Day leave below:';
+    }
+
+    const sessionBtns = [];
+    if (state.showFN) {
+        sessionBtns.push(`<button onclick="toggleAdvance('${state.dateStr}', '${state.email}', 'FN')" ${state.fnBtn.disabled} class="w-full py-2.5 px-3 text-xs font-bold rounded-xl border transition flex items-center justify-center gap-1.5 ${state.fnBtn.class}">${state.fnBtn.text}</button>`);
+    }
+    if (state.showAN) {
+        sessionBtns.push(`<button onclick="toggleAdvance('${state.dateStr}', '${state.email}', 'AN')" ${state.anBtn.disabled} class="w-full py-2.5 px-3 text-xs font-bold rounded-xl border transition flex items-center justify-center gap-1.5 ${state.anBtn.class}">${state.anBtn.text}</button>`);
+    }
+
+    const sessionGridClass = sessionBtns.length === 2 ? 'grid grid-cols-2 gap-2' : (sessionBtns.length === 1 ? 'grid grid-cols-1' : 'hidden');
+
+    bodyEl.innerHTML = `
+        <p class="text-[11px] text-gray-600 leading-relaxed">${helperText}</p>
+        ${sessionBtns.length > 0 ? `<div class="${sessionGridClass}">${sessionBtns.join('')}</div>` : ''}
+        <button onclick="toggleWholeDay('${state.dateStr}', '${state.email}')" ${state.wholeBtn.disabled} class="w-full py-2.5 px-3 text-xs font-bold rounded-xl border transition flex items-center justify-center gap-2 ${state.wholeBtn.class}">${state.wholeBtn.text}</button>
+    `;
+
+    window.openModal('general-unavail-modal');
+};
 
 
 // --- HELPERS & ACTIONS ---
@@ -3278,8 +3345,9 @@ window.toggleAdvance = async function(dateStr, email, session) {
                 if(typeof renderStaffUpcomingSummary === 'function') renderStaffUpcomingSummary(email);
             } catch(e) { console.error("UI Update failed", e); }
 
-            // C. CLOSE MODAL INSTANTLY
-            window.closeModal('day-detail-modal'); 
+            // C. CLOSE MODALS INSTANTLY
+            window.closeModal('general-unavail-modal');
+            window.closeModal('day-detail-modal');
 
             // D. SYNC TO CLOUD (Background)
             try {
@@ -3306,6 +3374,7 @@ window.toggleAdvance = async function(dateStr, email, session) {
         const detailsContainer = document.getElementById('unav-details-container');
         if(detailsContainer) detailsContainer.classList.add('hidden');
         
+        window.closeModal('general-unavail-modal');
         window.closeModal('day-detail-modal');
         window.openModal('unavailable-modal');
     }
@@ -3355,7 +3424,8 @@ window.toggleWholeDay = async function(dateStr, email) {
                 if(typeof renderStaffUpcomingSummary === 'function') renderStaffUpcomingSummary(email);
             } catch(e) { console.error("UI Update failed", e); }
 
-            // C. CLOSE MODAL INSTANTLY
+            // C. CLOSE MODALS INSTANTLY
+            window.closeModal('general-unavail-modal');
             window.closeModal('day-detail-modal');
 
             // D. SYNC TO CLOUD (Background)
@@ -3381,6 +3451,7 @@ window.toggleWholeDay = async function(dateStr, email) {
         const detailsContainer = document.getElementById('unav-details-container');
         if(detailsContainer) detailsContainer.classList.add('hidden');
         
+        window.closeModal('general-unavail-modal');
         window.closeModal('day-detail-modal');
         window.openModal('unavailable-modal');
     }
@@ -3571,6 +3642,7 @@ window.confirmUnavailable = async function () {
 
         // Cleanup & Success
         window.closeModal('unavailable-modal');
+        window.closeModal('general-unavail-modal');
         window.closeModal('day-detail-modal');
     } catch (e) {
         await UiModal.alert("Execution Error: " + e.message);

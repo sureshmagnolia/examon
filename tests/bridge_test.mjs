@@ -23,7 +23,8 @@ import {
     deduplicateStaffByEmail,
     mergeUniqueStaffLists,
     applyDocRealtimePayload,
-    applyCollectionRealtimePayloads
+    applyCollectionRealtimePayloads,
+    getGeneralUnavailabilityOptions
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -639,4 +640,49 @@ test('applyDocRealtimePayload and applyCollectionRealtimePayloads patch onSnapsh
     const presenceFnBody = invigSrc.slice(presenceFnStart, presenceFnEnd);
     assert.equal(presenceFnBody.includes('renderSlotsGridAdmin'), false, 'presence listener must not re-render slots grid');
     assert.match(invigSrc, /\bbuildTeamDeptBadgeHtml\b/);
+});
+
+test('getGeneralUnavailabilityOptions hides redundant scheduled sessions and highlights active marks', () => {
+    // Only FN slot scheduled -> show AN and Whole Day only
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: true, hasScheduledAN: false }),
+        { showFN: false, showAN: true, showWholeDay: true, activeCount: 0, statusLabel: '' }
+    );
+
+    // Only AN slot scheduled -> show FN and Whole Day only
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: false, hasScheduledAN: true }),
+        { showFN: true, showAN: false, showWholeDay: true, activeCount: 0, statusLabel: '' }
+    );
+
+    // Both FN and AN slots scheduled -> Whole Day only (unless one was advance-marked)
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: true, hasScheduledAN: true }),
+        { showFN: false, showAN: false, showWholeDay: true, activeCount: 0, statusLabel: '' }
+    );
+
+    // No slots scheduled -> show FN, AN, Whole Day
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: false, hasScheduledAN: false }),
+        { showFN: true, showAN: true, showWholeDay: true, activeCount: 0, statusLabel: '' }
+    );
+
+    // AN advance-marked while FN slot exists -> surface AN status badge and allow toggling AN
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: true, hasScheduledAN: false, anUnavail: true }),
+        { showFN: false, showAN: true, showWholeDay: true, activeCount: 1, statusLabel: 'AN Marked' }
+    );
+
+    // Whole Day marked -> allow clearing FN/AN/Whole Day cleanly
+    assert.deepEqual(
+        getGeneralUnavailabilityOptions({ hasScheduledFN: true, hasScheduledAN: false, fnUnavail: true, anUnavail: true, bothUnavail: true }),
+        { showFN: true, showAN: true, showWholeDay: true, activeCount: 2, statusLabel: 'Whole Day Marked' }
+    );
+
+    const invigSrc = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.js'), 'utf8');
+    const invigHtml = fs.readFileSync(path.join(path.resolve('.'), 'invigilation.html'), 'utf8');
+    assert.match(invigHtml, /id="general-unavail-modal"/);
+    assert.match(invigHtml, /id="day-detail-general-unav-btn"/);
+    assert.match(invigSrc, /\bopenGeneralUnavailModal\b/);
+    assert.match(invigSrc, /\bgetGeneralUnavailabilityOptions\b/);
 });
