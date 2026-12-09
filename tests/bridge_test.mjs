@@ -24,7 +24,8 @@ import {
     mergeUniqueStaffLists,
     applyDocRealtimePayload,
     applyCollectionRealtimePayloads,
-    getGeneralUnavailabilityOptions
+    getGeneralUnavailabilityOptions,
+    resolveDayClickTarget
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -685,5 +686,41 @@ test('getGeneralUnavailabilityOptions hides redundant scheduled sessions and hig
     assert.match(invigHtml, /id="day-detail-general-unav-btn"/);
     assert.match(invigSrc, /\bopenGeneralUnavailModal\b/);
     assert.match(invigSrc, /\bgetGeneralUnavailabilityOptions\b/);
-    assert.match(invigSrc, /if\s*\(\s*!hasSlots\s*\)\s*\{[^}]*openGeneralUnavailModal\(\)/s);
+    assert.match(invigHtml, /id="session-picker-modal"/);
+    assert.match(invigHtml, /id="day-detail-back-picker-btn"/);
+    assert.match(invigSrc, /\bresolveDayClickTarget\b/);
+});
+
+test('resolveDayClickTarget routes empty days to general unavailability, multi-slot days to picker, and chosen slots to detail', () => {
+    assert.deepEqual(
+        resolveDayClickTarget({ sessionKeys: [], isRestricted: false }),
+        { view: 'general_unavail', sortedKeys: [], targetKey: null }
+    );
+    assert.deepEqual(
+        resolveDayClickTarget({ sessionKeys: [], isRestricted: true }),
+        { view: 'locked_empty', sortedKeys: [], targetKey: null }
+    );
+    assert.deepEqual(
+        resolveDayClickTarget({ sessionKeys: ['10.12.2026 | 09:30 AM'] }),
+        { view: 'slot_detail', sortedKeys: ['10.12.2026 | 09:30 AM'], targetKey: '10.12.2026 | 09:30 AM' }
+    );
+    assert.deepEqual(
+        resolveDayClickTarget({ sessionKeys: ['10.12.2026 | 01:30 PM', '10.12.2026 | 09:30 AM'] }),
+        {
+            view: 'picker',
+            sortedKeys: ['10.12.2026 | 09:30 AM', '10.12.2026 | 01:30 PM'],
+            targetKey: null
+        }
+    );
+    assert.deepEqual(
+        resolveDayClickTarget({
+            sessionKeys: ['10.12.2026 | 01:30 PM', '10.12.2026 | 09:30 AM'],
+            selectedSlotKey: '10.12.2026 | 01:30 PM'
+        }),
+        {
+            view: 'slot_detail',
+            sortedKeys: ['10.12.2026 | 09:30 AM', '10.12.2026 | 01:30 PM'],
+            targetKey: '10.12.2026 | 01:30 PM'
+        }
+    );
 });

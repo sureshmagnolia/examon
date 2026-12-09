@@ -843,15 +843,49 @@
 
 
 
+<div id="session-picker-modal"
+        onclick="if(event.target === this) closeModal('session-picker-modal')"
+        class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-2.5 sm:p-4">
+        <div class="glass-panel w-full max-w-md transform transition-all scale-100 animate-slide-up bg-white/95 flex flex-col max-h-[85vh] rounded-2xl shadow-2xl overflow-hidden">
+            <div class="flex justify-between items-center px-4 py-2.5 sm:px-5 sm:py-3.5 border-b border-gray-100 shrink-0">
+                <div class="min-w-0">
+                    <h3 class="text-lg sm:text-xl font-bold text-gray-800 leading-tight" id="session-picker-title">Date</h3>
+                    <p class="text-[11px] text-gray-500 leading-tight">Select a session to open details</p>
+                </div>
+                <button type="button" onclick="closeModal('session-picker-modal')"
+                    class="text-gray-400 hover:text-gray-600 text-2xl sm:text-3xl leading-none p-1 shrink-0">&times;</button>
+            </div>
+
+            <div id="session-picker-list" class="space-y-2.5 p-3 sm:p-4 overflow-y-auto custom-scroll flex-1 min-h-0"></div>
+
+            <div class="px-3 py-2 sm:px-5 sm:py-2.5 border-t border-gray-100 shrink-0 bg-white/80 backdrop-blur-sm flex items-center justify-between gap-2">
+                <button type="button" id="picker-general-unav-btn" onclick="openGeneralUnavailModal()"
+                    class="hidden flex-1 min-w-0 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition active:scale-[0.99]">
+                    <span class="flex items-center gap-1.5 min-w-0 truncate">
+                        <span class="shrink-0">🗓️</span>
+                        <span class="truncate">General Unavailability (OD/DL/Leave)</span>
+                    </span>
+                    <span id="picker-general-unav-badge" class="hidden text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200 shrink-0"></span>
+                </button>
+                <button type="button" onclick="closeModal('session-picker-modal')"
+                    class="ml-auto shrink-0 text-xs sm:text-sm text-gray-500 hover:text-gray-800 font-semibold px-3 py-2 hover:bg-gray-100 rounded-xl transition">Close</button>
+            </div>
+        </div>
+    </div>
+
 <div id="day-detail-modal"
         class="hidden fixed inset-0 bg-gray-900/40 backdrop-blur-sm flex justify-center items-center z-50 p-2.5 sm:p-4">
         
         <div class="glass-panel w-full max-w-md transform transition-all scale-100 animate-slide-up bg-white/95 flex flex-col max-h-[90vh] sm:max-h-[85vh] rounded-2xl shadow-2xl overflow-hidden">
             
             <div class="flex justify-between items-center px-4 py-2.5 sm:px-5 sm:py-3.5 border-b border-gray-100 shrink-0">
-                <div class="min-w-0">
-                    <h3 class="text-lg sm:text-xl font-bold text-gray-800 leading-tight" id="modal-day-title">Date</h3>
-                    <p class="text-[11px] text-gray-500 leading-tight">Manage your availability</p>
+                <div class="flex items-center gap-2 min-w-0">
+                    <button type="button" id="day-detail-back-picker-btn"
+                        class="hidden px-2 py-1 text-[11px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition shrink-0">← All</button>
+                    <div class="min-w-0">
+                        <h3 class="text-lg sm:text-xl font-bold text-gray-800 leading-tight" id="modal-day-title">Date</h3>
+                        <p class="text-[11px] text-gray-500 leading-tight">Manage your availability</p>
+                    </div>
                 </div>
                 <button onclick="closeModal('day-detail-modal')"
                     class="text-gray-400 hover:text-gray-600 text-2xl sm:text-3xl leading-none p-1 shrink-0">&times;</button>
@@ -2476,7 +2510,7 @@
         </div>
     </div>
 
-    <script type="module" src="invigilation.js?v=12.8.88">
+    <script type="module" src="invigilation.js?v=12.8.89">
     </script>
 
 

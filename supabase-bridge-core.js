@@ -824,3 +824,51 @@ export function getGeneralUnavailabilityOptions({
 
     return { showFN, showAN, showWholeDay, activeCount, statusLabel };
 }
+
+/**
+ * Decides which modal view opens when an invigilator clicks a date:
+ * - `'general_unavail'` when there are no scheduled slots and editing is allowed
+ * - `'locked_empty'` when there are no scheduled slots on a locked date
+ * - `'picker'` when 2+ slots exist on the date and none is selected yet
+ * - `'slot_detail'` when 1 slot exists or a specific slot key was chosen
+ */
+export function resolveDayClickTarget({ sessionKeys = [], selectedSlotKey = null, isRestricted = false } = {}) {
+    const keys = Array.isArray(sessionKeys) ? [...sessionKeys] : [];
+    const isAfternoon = (key) => {
+        const timePart = String(key || '').split('|')[1] || '';
+        const t = timePart.trim().toUpperCase();
+        return t.includes('PM') || t.startsWith('12:') || t.startsWith('12.');
+    };
+    const sortedKeys = keys.sort((a, b) => {
+        const aAn = isAfternoon(a) ? 1 : 0;
+        const bAn = isAfternoon(b) ? 1 : 0;
+        if (aAn !== bAn) return aAn - bAn;
+        return String(a).localeCompare(String(b));
+    });
+
+    if (sortedKeys.length === 0) {
+        return {
+            view: isRestricted ? 'locked_empty' : 'general_unavail',
+            sortedKeys,
+            targetKey: null
+        };
+    }
+
+    if (sortedKeys.length > 1 && (!selectedSlotKey || !sortedKeys.includes(selectedSlotKey))) {
+        return {
+            view: 'picker',
+            sortedKeys,
+            targetKey: null
+        };
+    }
+
+    const targetKey = (selectedSlotKey && sortedKeys.includes(selectedSlotKey))
+        ? selectedSlotKey
+        : sortedKeys[0];
+
+    return {
+        view: 'slot_detail',
+        sortedKeys,
+        targetKey
+    };
+}

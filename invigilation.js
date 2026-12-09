@@ -3,7 +3,7 @@ import {
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
     initializeAppCheck, ReCaptchaV3Provider, getApp
 } from "./supabase-bridge.js";
-import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists, getGeneralUnavailabilityOptions } from "./supabase-bridge-core.js";
+import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists, getGeneralUnavailabilityOptions, resolveDayClickTarget } from "./supabase-bridge-core.js";
 
 // --- INITIALIZE APP CHECK ---
 const app = getApp(); 
@@ -2364,7 +2364,33 @@ function buildTeamDeptBadgeHtml(rawDept) {
     return `<span title="${safeDept}" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold border ${tone.pill} shrink-0 max-w-[100px] leading-none"><span class="w-1.5 h-1.5 rounded-full ${tone.dot} shrink-0"></span><span class="truncate">${safeDept}</span></span>`;
 }
 
-window.openDayDetail = function (dateStr, email) {
+function syncGeneralUnavFooterButton(btnId, badgeId, statusLabel, isRestricted) {
+    const btn = document.getElementById(btnId);
+    const badge = document.getElementById(badgeId);
+    if (!btn) return;
+
+    if (isRestricted) {
+        btn.classList.add('hidden');
+        if (badge) {
+            badge.textContent = '';
+            badge.classList.add('hidden');
+        }
+        return;
+    }
+
+    btn.classList.remove('hidden');
+    if (badge) {
+        if (statusLabel) {
+            badge.textContent = statusLabel;
+            badge.classList.remove('hidden');
+        } else {
+            badge.textContent = '';
+            badge.classList.add('hidden');
+        }
+    }
+}
+
+window.openDayDetail = function (dateStr, email, selectedSlotKey = null) {
     document.getElementById('modal-day-title').textContent = dateStr;
     const container = document.getElementById('modal-sessions-container');
     container.innerHTML = '';
@@ -2396,37 +2422,188 @@ window.openDayDetail = function (dateStr, email) {
     let hasScheduledFN = false;
     let hasScheduledAN = false;
 
-    // 2. RENDER EXAM SESSIONS
-    const sessions = Object.keys(invigilationSlots).filter(k => k.startsWith(dateStr));
+    const rawSessionKeys = Object.keys(invigilationSlots).filter(k => k.startsWith(dateStr));
+    const routing = resolveDayClickTarget({
+        sessionKeys: rawSessionKeys,
+        selectedSlotKey,
+        isRestricted
+    });
+    const sessions = routing.sortedKeys;
 
-    if (sessions.length > 0) {
-        sessions.forEach(key => {
-            const slot = invigilationSlots[key];
-            const filled = slot.assigned.length;
-            const needed = slot.required - filled;
+    const sessionSummaries = sessions.map(key => {
+        const slot = invigilationSlots[key];
+        const filled = slot.assigned.length;
+        const needed = slot.required - filled;
+        const isUnavailable = isUserUnavailable(slot, email, key);
+        const isAssigned = slot.assigned.includes(email);
+        const isLocked = slot.isLocked;
+        const isAdminLocked = slot.isAdminLocked || false;
+        const isPostedByMe = slot.exchangeRequests && slot.exchangeRequests.includes(email);
+        const marketOffers = slot.exchangeRequests ? slot.exchangeRequests.filter(e => e !== email) : [];
 
-            // Status Checks
-            const isUnavailable = isUserUnavailable(slot, email, key);
-            const isAssigned = slot.assigned.includes(email);
-            const isLocked = slot.isLocked;
-            const isAdminLocked = slot.isAdminLocked || false;
-            const isPostedByMe = slot.exchangeRequests && slot.exchangeRequests.includes(email);
-            const marketOffers = slot.exchangeRequests ? slot.exchangeRequests.filter(e => e !== email) : [];
+        const timeLabel = (key.split(' | ')[1] || '').trim();
+        const t = timeLabel.toUpperCase();
+        const isAN = (t.includes("PM") || t.startsWith("12:") || t.startsWith("12."));
+        const sessLabel = isAN ? "AFTERNOON (AN)" : "FORENOON (FN)";
 
-            const t = key.split(' | ')[1].toUpperCase();
-            const isAN = (t.includes("PM") || t.startsWith("12:") || t.startsWith("12."));
-            const sessLabel = isAN ? "AFTERNOON (AN)" : "FORENOON (FN)";
+        if (isAN) {
+            hasScheduledAN = true;
+            if (isAssigned) isAssignedAN = true;
+            if (isAdminLocked) adminLockAN = true;
+        } else {
+            hasScheduledFN = true;
+            if (isAssigned) isAssignedFN = true;
+            if (isAdminLocked) adminLockFN = true;
+        }
 
-            if (isAN) {
-                hasScheduledAN = true;
-                if (isAssigned) isAssignedAN = true;
-                if (isAdminLocked) adminLockAN = true;
-            } else {
-                hasScheduledFN = true;
-                if (isAssigned) isAssignedFN = true;
-                if (isAdminLocked) adminLockFN = true;
+        let badgeText = needed <= 0 ? `Full · ${filled}/${slot.required}` : `${needed} Open · ${filled}/${slot.required}`;
+        let badgeClass = needed <= 0 ? 'bg-gray-100 text-gray-600' : 'bg-indigo-100 text-indigo-700';
+        if (isAssigned) {
+            badgeText = isPostedByMe ? '⏳ Exchange Posted' : '✅ Assigned';
+            badgeClass = isPostedByMe ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700';
+        } else if (isUnavailable) {
+            badgeText = '⛔ Unavailable';
+            badgeClass = 'bg-red-100 text-red-700';
+        } else if (marketOffers.length > 0) {
+            badgeText = `♻️ ${marketOffers.length} Exchange`;
+            badgeClass = 'bg-purple-100 text-purple-700';
+        } else if (isAdminLocked) {
+            badgeText = `🛡️ Locked · ${filled}/${slot.required}`;
+            badgeClass = 'bg-amber-100 text-amber-700';
+        }
+
+        return {
+            key, slot, filled, needed, isUnavailable, isAssigned,
+            isLocked, isAdminLocked, isPostedByMe, marketOffers,
+            timeLabel, isAN, sessLabel, badgeText, badgeClass
+        };
+    });
+
+    if (!isRestricted) {
+        const adv = advanceUnavailability[dateStr] || { FN: [], AN: [] };
+        const fnUnavail = adv.FN && adv.FN.some(u => (typeof u === 'string' ? u === email : u.email === email));
+        const anUnavail = adv.AN && adv.AN.some(u => (typeof u === 'string' ? u === email : u.email === email));
+        const bothUnavail = fnUnavail && anUnavail;
+
+        const getBtnState = (isAssigned, isMarked, label, isAdminLocked) => {
+            if (isAdminLocked && !isMarked) return { disabled: 'disabled', class: 'bg-amber-50 text-amber-500 border-amber-100 cursor-not-allowed', text: `🛡️ ${label} Admin Locked` };
+            if (isAssigned) return { disabled: 'disabled', class: 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed', text: `🚫 On Duty (${label})` };
+            if (isMarked) return { disabled: '', class: 'bg-red-600 text-white border-red-700 hover:bg-red-700', text: `🚫 ${label} Unavailable` };
+            return { disabled: '', class: 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50', text: `Mark ${label}` };
+        };
+
+        const fnBtn = getBtnState(isAssignedFN, fnUnavail, "FN", adminLockFN);
+        const anBtn = getBtnState(isAssignedAN, anUnavail, "AN", adminLockAN);
+
+        const anyDuty = isAssignedFN || isAssignedAN;
+        const anyAdminLock = adminLockFN || adminLockAN;
+
+        let wholeClass, wholeText, wholeDisabled;
+        if (anyAdminLock) {
+            wholeClass = "bg-amber-50 text-amber-500 border-amber-100 cursor-not-allowed";
+            wholeText = "🛡️ Whole Day Locked by Admin";
+            wholeDisabled = "disabled";
+        } else if (anyDuty) {
+            wholeClass = "bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed";
+            wholeText = "🚫 Cannot Mark Whole Day (On Duty)";
+            wholeDisabled = "disabled";
+        } else {
+            wholeClass = bothUnavail ? 'bg-red-800 text-white border-red-900' : 'bg-white text-indigo-600 border-indigo-200 hover:bg-indigo-100';
+            wholeText = bothUnavail ? '🚫 Clear Whole Day Unavailability' : '📅 Mark Whole Day Unavailable';
+            wholeDisabled = "";
+        }
+
+        const genOpts = getGeneralUnavailabilityOptions({
+            hasScheduledFN,
+            hasScheduledAN,
+            fnUnavail,
+            anUnavail,
+            bothUnavail
+        });
+
+        window._pendingGeneralUnavState = {
+            dateStr,
+            email,
+            hasSlots: sessions.length > 0,
+            hasScheduledFN,
+            hasScheduledAN,
+            fnBtn,
+            anBtn,
+            wholeBtn: { class: wholeClass, text: wholeText, disabled: wholeDisabled },
+            ...genOpts
+        };
+    } else {
+        window._pendingGeneralUnavState = null;
+    }
+
+    const genStatusLabel = window._pendingGeneralUnavState ? window._pendingGeneralUnavState.statusLabel : '';
+
+    if (routing.view === 'general_unavail') {
+        window.closeModal('session-picker-modal');
+        window.closeModal('day-detail-modal');
+        window.openGeneralUnavailModal();
+        return;
+    }
+
+    if (routing.view === 'picker') {
+        window.closeModal('day-detail-modal');
+        const pickerTitle = document.getElementById('session-picker-title');
+        const pickerList = document.getElementById('session-picker-list');
+        if (pickerTitle) pickerTitle.textContent = dateStr;
+        if (pickerList) {
+            pickerList.innerHTML = '';
+            sessionSummaries.forEach(item => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = "w-full text-left bg-white hover:bg-indigo-50/50 active:scale-[0.99] border border-gray-200 hover:border-indigo-200 rounded-2xl p-3.5 shadow-sm transition flex items-center justify-between gap-3";
+                const slotIcon = item.isAN ? '🌤️' : '☀️';
+                btn.innerHTML = `
+                    <div class="flex items-center gap-3 min-w-0">
+                        <span class="w-9 h-9 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-base shrink-0">${slotIcon}</span>
+                        <div class="min-w-0">
+                            <div class="text-sm font-black text-gray-800 leading-tight truncate">${item.sessLabel}</div>
+                            <div class="text-[11px] text-gray-500 font-medium mt-0.5">${escapeHtml(item.timeLabel)} · ${item.slot.assigned.length}/${item.slot.required} filled</div>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${item.badgeClass}">${item.badgeText}</span>
+                        <span class="text-gray-400 text-lg font-bold leading-none">›</span>
+                    </div>
+                `;
+                btn.addEventListener('click', () => window.openDayDetail(dateStr, email, item.key));
+                pickerList.appendChild(btn);
+            });
+            if (isRestricted) {
+                const lockedNote = document.createElement('div');
+                lockedNote.className = "bg-gray-100 p-2.5 rounded-xl border border-gray-200 text-center";
+                lockedNote.innerHTML = `<p class="text-[11px] text-gray-500 font-bold italic">🚫 Unavailability Editing Locked (${restrictLabel.replace(/[()]/g, '')})</p>`;
+                pickerList.appendChild(lockedNote);
             }
+        }
+        syncGeneralUnavFooterButton('picker-general-unav-btn', 'picker-general-unav-badge', genStatusLabel, isRestricted);
+        window.openModal('session-picker-modal');
+        return;
+    }
 
+    // 2. RENDER SINGLE / SELECTED EXAM SESSION CARD
+    window.closeModal('session-picker-modal');
+    const backPickerBtn = document.getElementById('day-detail-back-picker-btn');
+    if (backPickerBtn) {
+        if (sessions.length > 1) {
+            backPickerBtn.classList.remove('hidden');
+            backPickerBtn.onclick = () => window.openDayDetail(dateStr, email);
+        } else {
+            backPickerBtn.classList.add('hidden');
+            backPickerBtn.onclick = null;
+        }
+    }
+
+    const activeItems = routing.targetKey
+        ? sessionSummaries.filter(item => item.key === routing.targetKey)
+        : [];
+
+    if (activeItems.length > 0) {
+        activeItems.forEach(({ key, slot, filled, needed, isUnavailable, isAssigned, isLocked, isAdminLocked, isPostedByMe, marketOffers, sessLabel }) => {
             // --- MODERN MOBILE CARDS ---
             let cardStatus = "";
             let cardActions = "";
@@ -2463,160 +2640,81 @@ window.openDayDetail = function (dateStr, email) {
                 } else {
                     cardActions = `<button onclick="cancelDuty('${key}', '${email}', ${isLocked})" class="w-full mt-2 bg-red-50 text-red-600 border border-red-100 py-2 rounded-lg text-xs font-bold active:scale-95 transition-all">Cancel Duty</button>`;
                 }
-            } else if (isUnavailable) {            cardBg = "bg-red-50/30";
-            borderColor = "border-red-100";
-            cardStatus = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-red-600 bg-red-100">⛔ Unavailable</span>`;
-            cardActions = `<button onclick="setAvailability('${key}', '${email}', true)" class="w-full mt-2 bg-white text-blue-600 border border-blue-200 py-2 rounded-lg text-xs font-bold active:scale-95 transition-all">Undo Unavailability</button>`;
-        } else if (marketOffers.length > 0) {
-            cardBg = "bg-purple-50/50";
-            borderColor = "border-purple-200";
-            cardStatus = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-purple-700 bg-purple-100">♻️ ${marketOffers.length} Exchange Offer(s)</span>`;
-            const takeBtn = marketOffers.map(seller => `<button onclick="acceptExchange('${key}', '${email}', '${seller}')" class="w-full mt-2 bg-purple-600 text-white py-2 rounded-lg text-xs font-bold shadow-md active:scale-95 transition-all">Take Duty from ${getNameFromEmail(seller)}</button>`).join('');
-            cardActions = takeBtn;
-        } else {
-            const isFull = needed <= 0;
-            cardStatus = isFull ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-gray-500 bg-gray-100">Full</span>` : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-indigo-600 bg-indigo-100">${needed} Spot(s) Open</span>`;
-
-            const volBtn = (isFull || isLocked || isAdminLocked) ? "" : `<button onclick="volunteer('${key}', '${email}')" class="flex-1 bg-indigo-600 text-white py-2 rounded-lg text-xs font-bold shadow-md active:scale-95 transition-all">Volunteer</button>`;
-            const unavBtn = (isAdminLocked) ? "" : `<button onclick="setAvailability('${key}', '${email}', false)" class="flex-1 bg-white text-red-600 border border-red-200 py-2 rounded-lg text-xs font-bold active:scale-95 transition-all">Unavailable</button>`;
-
-            if (isAdminLocked) {
-                cardActions = `<div class="mt-2 text-center text-[10px] text-amber-600 font-bold bg-amber-50 py-1.5 rounded-lg border border-amber-100">🛡️ Posting Restricted by Admin</div>`;
-            } else if (isLocked && !isFull) {
-                cardActions = `<div class="flex gap-2 mt-2"><div class="flex-1 bg-gray-100 text-gray-400 py-2 rounded-lg text-xs font-bold text-center border border-gray-200">🔒 Locked</div>${unavBtn}</div>`;
-            } else if (isFull) {
-                cardActions = `<div class="flex gap-2 mt-2"><div class="flex-1 bg-gray-50 text-gray-400 py-2 rounded-lg text-xs font-bold text-center border border-gray-100">Slot Full</div>${unavBtn}</div>`;
+            } else if (isUnavailable) {
+                cardBg = "bg-red-50/30";
+                borderColor = "border-red-100";
+                cardStatus = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-red-600 bg-red-100">⛔ Unavailable</span>`;
+                cardActions = `<button onclick="setAvailability('${key}', '${email}', true)" class="w-full mt-2 bg-white text-blue-600 border border-blue-200 py-2 rounded-lg text-xs font-bold active:scale-95 transition-all">Undo Unavailability</button>`;
+            } else if (marketOffers.length > 0) {
+                cardBg = "bg-purple-50/50";
+                borderColor = "border-purple-200";
+                cardStatus = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-purple-700 bg-purple-100">♻️ ${marketOffers.length} Exchange Offer(s)</span>`;
+                const takeBtn = marketOffers.map(seller => `<button onclick="acceptExchange('${key}', '${email}', '${seller}')" class="w-full mt-2 bg-purple-600 text-white py-2 rounded-lg text-xs font-bold shadow-md active:scale-95 transition-all">Take Duty from ${getNameFromEmail(seller)}</button>`).join('');
+                cardActions = takeBtn;
             } else {
-                cardActions = `<div class="flex gap-2 mt-2">${volBtn}${unavBtn}</div>`;
+                const isFull = needed <= 0;
+                cardStatus = isFull ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-gray-500 bg-gray-100">Full</span>` : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold text-indigo-600 bg-indigo-100">${needed} Spot(s) Open</span>`;
+
+                const volBtn = (isFull || isLocked || isAdminLocked) ? "" : `<button onclick="volunteer('${key}', '${email}')" class="flex-1 bg-indigo-600 text-white py-2 rounded-lg text-xs font-bold shadow-md active:scale-95 transition-all">Volunteer</button>`;
+                const unavBtn = (isAdminLocked) ? "" : `<button onclick="setAvailability('${key}', '${email}', false)" class="flex-1 bg-white text-red-600 border border-red-200 py-2 rounded-lg text-xs font-bold active:scale-95 transition-all">Unavailable</button>`;
+
+                if (isAdminLocked) {
+                    cardActions = `<div class="mt-2 text-center text-[10px] text-amber-600 font-bold bg-amber-50 py-1.5 rounded-lg border border-amber-100">🛡️ Posting Restricted by Admin</div>`;
+                } else if (isLocked && !isFull) {
+                    cardActions = `<div class="flex gap-2 mt-2"><div class="flex-1 bg-gray-100 text-gray-400 py-2 rounded-lg text-xs font-bold text-center border border-gray-200">🔒 Locked</div>${unavBtn}</div>`;
+                } else if (isFull) {
+                    cardActions = `<div class="flex gap-2 mt-2"><div class="flex-1 bg-gray-50 text-gray-400 py-2 rounded-lg text-xs font-bold text-center border border-gray-100">Slot Full</div>${unavBtn}</div>`;
+                } else {
+                    cardActions = `<div class="flex gap-2 mt-2">${volBtn}${unavBtn}</div>`;
+                }
             }
-        }
 
-        // --- STAFF LIST RENDER ---
-        let staffListHtml = '';
-        if (slot.assigned.length > 0) {
-            const listItems = slot.assigned.map(st => {
-                const s = findStaffByEmail(st) || staffMap.get(st.toLowerCase()) || { name: st.split('@')[0] };
-                const isExchanging = slot.exchangeRequests && slot.exchangeRequests.includes(st);
-                const statusIcon = isExchanging ? "⏳" : "✅";
-                const phone = s.phone ? s.phone.replace(/\D/g, '') : '';
-                const isSelf = st.toLowerCase() === String(email || '').toLowerCase();
-                const deptBadgeHtml = buildTeamDeptBadgeHtml(s.dept);
-                const contactBtns = (phone && !isSelf) ? `
-                    <div class="flex items-center gap-1 shrink-0">
-                        <a href="tel:${phone}" class="p-1.5 text-green-600 bg-green-50 rounded-full border border-green-100 active:bg-green-100 transition-colors"><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"></path></svg></a>
-                        <a href="https://wa.me/91${phone}" target="_blank" class="p-1.5 text-emerald-600 bg-emerald-50 rounded-full border border-emerald-100 active:bg-emerald-100 transition-colors"><svg class="w-3 h-3 fill-current" viewBox="0 0 24 24"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.438 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg></a>
-                    </div>` : '';
-                return `<div class="flex justify-between items-center gap-2 bg-white/70 px-2 py-1.5 rounded-lg border border-gray-100/80"><div class="flex items-center gap-1.5 min-w-0 flex-1"><span class="text-xs shrink-0">${statusIcon}</span><span class="text-[11px] font-bold text-gray-700 truncate">${escapeHtml(s.name)}</span>${deptBadgeHtml}</div>${contactBtns}</div>`;
-            }).join('');
+            // --- STAFF LIST RENDER ---
+            let staffListHtml = '';
+            if (slot.assigned.length > 0) {
+                const listItems = slot.assigned.map(st => {
+                    const s = findStaffByEmail(st) || staffMap.get(st.toLowerCase()) || { name: st.split('@')[0] };
+                    const isExchanging = slot.exchangeRequests && slot.exchangeRequests.includes(st);
+                    const statusIcon = isExchanging ? "⏳" : "✅";
+                    const phone = s.phone ? s.phone.replace(/\D/g, '') : '';
+                    const isSelf = st.toLowerCase() === String(email || '').toLowerCase();
+                    const deptBadgeHtml = buildTeamDeptBadgeHtml(s.dept);
+                    const contactBtns = (phone && !isSelf) ? `
+                        <div class="flex items-center gap-1 shrink-0">
+                            <a href="tel:${phone}" class="p-1.5 text-green-600 bg-green-50 rounded-full border border-green-100 active:bg-green-100 transition-colors"><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"></path></svg></a>
+                            <a href="https://wa.me/91${phone}" target="_blank" class="p-1.5 text-emerald-600 bg-emerald-50 rounded-full border border-emerald-100 active:bg-emerald-100 transition-colors"><svg class="w-3 h-3 fill-current" viewBox="0 0 24 24"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.438 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg></a>
+                        </div>` : '';
+                    return `<div class="flex justify-between items-center gap-2 bg-white/70 px-2 py-1.5 rounded-lg border border-gray-100/80"><div class="flex items-center gap-1.5 min-w-0 flex-1"><span class="text-xs shrink-0">${statusIcon}</span><span class="text-[11px] font-bold text-gray-700 truncate">${escapeHtml(s.name)}</span>${deptBadgeHtml}</div>${contactBtns}</div>`;
+                }).join('');
 
-            staffListHtml = `<div class="mt-2.5 pt-2 border-t border-gray-100/70"><div class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1 px-0.5">Current Team</div><div class="space-y-1 max-h-48 sm:max-h-56 overflow-y-auto custom-scroll">${listItems}</div></div>`;
-        }
+                staffListHtml = `<div class="mt-2.5 pt-2 border-t border-gray-100/70"><div class="text-[9px] font-black text-gray-400 uppercase tracking-widest mb-1 px-0.5">Current Team</div><div class="space-y-1 max-h-48 sm:max-h-56 overflow-y-auto custom-scroll">${listItems}</div></div>`;
+            }
 
-        container.innerHTML += `
-            <div class="${cardBg} p-3 sm:p-3.5 rounded-2xl border ${borderColor} shadow-sm transition-all duration-300">
-                <div class="flex justify-between items-start mb-2">
-                    <div class="min-w-0">
-                        <h4 class="font-black text-gray-800 text-sm leading-tight mb-0.5">${sessLabel}</h4>
-                        <p class="text-[10px] text-gray-500 font-medium">${key.split('|')[1]}</p>
+            container.innerHTML += `
+                <div class="${cardBg} p-3 sm:p-3.5 rounded-2xl border ${borderColor} shadow-sm transition-all duration-300">
+                    <div class="flex justify-between items-start mb-2">
+                        <div class="min-w-0">
+                            <h4 class="font-black text-gray-800 text-sm leading-tight mb-0.5">${sessLabel}</h4>
+                            <p class="text-[10px] text-gray-500 font-medium">${key.split('|')[1]}</p>
+                        </div>
+                        <div class="flex flex-col items-end gap-1">
+                            ${cardStatus}
+                            <span class="text-[10px] font-bold text-gray-400 bg-white/80 px-2 py-0.5 rounded border border-gray-100">${filled}/${slot.required} filled</span>
+                        </div>
                     </div>
-                    <div class="flex flex-col items-end gap-1">
-                        ${cardStatus}
-                        <span class="text-[10px] font-bold text-gray-400 bg-white/80 px-2 py-0.5 rounded border border-gray-100">${filled}/${slot.required} filled</span>
-                    </div>
-                </div>
-                ${cardActions}
-                ${staffListHtml}
-            </div>`;
-        });    } else {
+                    ${cardActions}
+                    ${staffListHtml}
+                </div>`;
+        });
+    } else {
         container.innerHTML = `<p class="text-gray-400 text-xs sm:text-sm text-center py-4 bg-gray-50 rounded-xl border border-gray-100">No exam sessions scheduled for this date.</p>`;
     }
 
-    const generalUnavBtn = document.getElementById('day-detail-general-unav-btn');
-    const generalUnavBadge = document.getElementById('day-detail-general-unav-badge');
+    syncGeneralUnavFooterButton('day-detail-general-unav-btn', 'day-detail-general-unav-badge', genStatusLabel, isRestricted);
 
-    // 3. ADVANCE / GENERAL UNAVAILABILITY SECTION (Sub-modal button)
     if (isRestricted) {
-         if (generalUnavBtn) generalUnavBtn.classList.add('hidden');
-         if (generalUnavBadge) generalUnavBadge.classList.add('hidden');
-         window._pendingGeneralUnavState = null;
          let reasonMsg = isPast ? "Date in Past" : "Date > 3 Months ahead";
          container.innerHTML += `<div class="mt-2 pt-2 border-t border-gray-200"><div class="bg-gray-100 p-2.5 rounded-lg border border-gray-200 text-center"><p class="text-[11px] text-gray-500 font-bold italic">🚫 Unavailability Editing Locked (${reasonMsg})</p></div></div>`;
-         window.openModal('day-detail-modal');
-         return;
-    }
-
-    const adv = advanceUnavailability[dateStr] || { FN: [], AN: [] };
-    const fnUnavail = adv.FN && adv.FN.some(u => (typeof u === 'string' ? u === email : u.email === email));
-    const anUnavail = adv.AN && adv.AN.some(u => (typeof u === 'string' ? u === email : u.email === email));
-    const bothUnavail = fnUnavail && anUnavail;
-
-    const getBtnState = (isAssigned, isMarked, label, isAdminLocked) => {
-        if (isAdminLocked && !isMarked) return { disabled: 'disabled', class: 'bg-amber-50 text-amber-500 border-amber-100 cursor-not-allowed', text: `🛡️ ${label} Admin Locked` };
-        if (isAssigned) return { disabled: 'disabled', class: 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed', text: `🚫 On Duty (${label})` };
-        if (isMarked) return { disabled: '', class: 'bg-red-600 text-white border-red-700 hover:bg-red-700', text: `🚫 ${label} Unavailable` };
-        return { disabled: '', class: 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50', text: `Mark ${label}` };
-    };
-
-    const fnBtn = getBtnState(isAssignedFN, fnUnavail, "FN", adminLockFN);
-    const anBtn = getBtnState(isAssignedAN, anUnavail, "AN", adminLockAN);
-
-    const anyDuty = isAssignedFN || isAssignedAN;
-    const anyAdminLock = adminLockFN || adminLockAN;
-
-    let wholeClass, wholeText, wholeDisabled;
-    if (anyAdminLock) {
-        wholeClass = "bg-amber-50 text-amber-500 border-amber-100 cursor-not-allowed";
-        wholeText = "🛡️ Whole Day Locked by Admin";
-        wholeDisabled = "disabled";
-    } else if (anyDuty) {
-        wholeClass = "bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed";
-        wholeText = "🚫 Cannot Mark Whole Day (On Duty)";
-        wholeDisabled = "disabled";
-    } else {
-        wholeClass = bothUnavail ? 'bg-red-800 text-white border-red-900' : 'bg-white text-indigo-600 border-indigo-200 hover:bg-indigo-100';
-        wholeText = bothUnavail ? '🚫 Clear Whole Day Unavailability' : '📅 Mark Whole Day Unavailable';
-        wholeDisabled = "";
-    }
-
-    const genOpts = getGeneralUnavailabilityOptions({
-        hasScheduledFN,
-        hasScheduledAN,
-        fnUnavail,
-        anUnavail,
-        bothUnavail
-    });
-
-    const hasSlots = sessions.length > 0;
-
-    window._pendingGeneralUnavState = {
-        dateStr,
-        email,
-        hasSlots,
-        hasScheduledFN,
-        hasScheduledAN,
-        fnBtn,
-        anBtn,
-        wholeBtn: { class: wholeClass, text: wholeText, disabled: wholeDisabled },
-        ...genOpts
-    };
-
-    if (!hasSlots) {
-        window.closeModal('day-detail-modal');
-        window.openGeneralUnavailModal();
-        return;
-    }
-
-    if (generalUnavBtn) {
-        generalUnavBtn.classList.remove('hidden');
-        if (generalUnavBadge) {
-            if (genOpts.statusLabel) {
-                generalUnavBadge.textContent = genOpts.statusLabel;
-                generalUnavBadge.classList.remove('hidden');
-            } else {
-                generalUnavBadge.textContent = '';
-                generalUnavBadge.classList.add('hidden');
-            }
-        }
     }
 
     window.openModal('day-detail-modal');
@@ -2644,7 +2742,7 @@ window.openGeneralUnavailModal = function () {
     } else if (state.hasScheduledAN && !state.hasScheduledFN) {
         helperText = 'Afternoon (AN) is managed directly in the slot card. Mark leave for Forenoon (FN) or Whole Day below:';
     } else if (state.hasScheduledFN && state.hasScheduledAN) {
-        helperText = 'Scheduled FN/AN slots can be marked unavailable above with reasons. Mark Whole Day leave below:';
+        helperText = 'Scheduled FN/AN slots are managed in each slot card. Mark Whole Day leave below:';
     }
 
     const sessionBtns = [];
@@ -3360,6 +3458,7 @@ window.toggleAdvance = async function(dateStr, email, session) {
 
             // C. CLOSE MODALS INSTANTLY
             window.closeModal('general-unavail-modal');
+            window.closeModal('session-picker-modal');
             window.closeModal('day-detail-modal');
 
             // D. SYNC TO CLOUD (Background)
@@ -3388,6 +3487,7 @@ window.toggleAdvance = async function(dateStr, email, session) {
         if(detailsContainer) detailsContainer.classList.add('hidden');
         
         window.closeModal('general-unavail-modal');
+        window.closeModal('session-picker-modal');
         window.closeModal('day-detail-modal');
         window.openModal('unavailable-modal');
     }
@@ -3439,6 +3539,7 @@ window.toggleWholeDay = async function(dateStr, email) {
 
             // C. CLOSE MODALS INSTANTLY
             window.closeModal('general-unavail-modal');
+            window.closeModal('session-picker-modal');
             window.closeModal('day-detail-modal');
 
             // D. SYNC TO CLOUD (Background)
@@ -3465,12 +3566,11 @@ window.toggleWholeDay = async function(dateStr, email) {
         if(detailsContainer) detailsContainer.classList.add('hidden');
         
         window.closeModal('general-unavail-modal');
+        window.closeModal('session-picker-modal');
         window.closeModal('day-detail-modal');
         window.openModal('unavailable-modal');
     }
 }
-
-
 
 // --- STANDARD EXPORTS ---
 window.toggleLock = async function (key) {
@@ -3656,6 +3756,7 @@ window.confirmUnavailable = async function () {
         // Cleanup & Success
         window.closeModal('unavailable-modal');
         window.closeModal('general-unavail-modal');
+        window.closeModal('session-picker-modal');
         window.closeModal('day-detail-modal');
     } catch (e) {
         await UiModal.alert("Execution Error: " + e.message);
