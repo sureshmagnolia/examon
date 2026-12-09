@@ -638,4 +638,5 @@ test('applyDocRealtimePayload and applyCollectionRealtimePayloads patch onSnapsh
     assert.ok(presenceFnStart !== -1 && presenceFnEnd > presenceFnStart);
     const presenceFnBody = invigSrc.slice(presenceFnStart, presenceFnEnd);
     assert.equal(presenceFnBody.includes('renderSlotsGridAdmin'), false, 'presence listener must not re-render slots grid');
+    assert.match(invigSrc, /\bbuildTeamDeptBadgeHtml\b/);
 });
