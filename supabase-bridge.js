@@ -15,12 +15,14 @@ import {
     applySentinelsAndMerge,
     applyQueryConstraints,
     normalizeStoragePath,
-    buildRowPayload
+    buildRowPayload,
+    createAuthStorageAdapter
 } from './supabase-bridge-core.js';
 
 const STORAGE_BUCKET = 'examflow-storage';
 
 let _supabase = null;
+let _authStorage = null;
 let _authListeners = new Set();
 let _currentUser = null;
 let _lastNotifiedUid = undefined;
@@ -37,6 +39,13 @@ function readPublicConfig() {
     };
 }
 
+function getAuthStorage() {
+    if (!_authStorage) {
+        _authStorage = createAuthStorageAdapter();
+    }
+    return _authStorage;
+}
+
 function getSupabase() {
     if (_supabase) return _supabase;
     const { supabaseUrl, supabaseAnonKey } = readPublicConfig();
@@ -47,6 +56,7 @@ function getSupabase() {
     }
     _supabase = createClient(supabaseUrl, supabaseAnonKey, {
         auth: {
+            storage: getAuthStorage(),
             persistSession: true,
             autoRefreshToken: true,
             detectSessionInUrl: true,
@@ -263,6 +273,7 @@ export async function signOut() {
     _lastNotifiedUid = null;
     _currentUser = null;
     authSingleton.currentUser = null;
+    await getAuthStorage().clear();
     await sb.auth.signOut();
 }
 

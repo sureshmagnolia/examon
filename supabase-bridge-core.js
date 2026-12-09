@@ -461,3 +461,115 @@ export function buildRowPayload(info, dataObj, nowIso = new Date().toISOString()
     }
     return row;
 }
+
+/**
+ * Builds a persistent Supabase Auth storage adapter backed by IndexedDB and an
+ * in-memory cache so app-level `localStorage.clear()` calls (e.g., Replace
+ * Restore, Drive Restore, or Factory Reset) never wipe the Supabase JWT session.
+ */
+export function createAuthStorageAdapter({
+    indexedDBRef = typeof globalThis !== 'undefined' ? globalThis.indexedDB : undefined,
+    localStorageRef = typeof globalThis !== 'undefined' ? globalThis.localStorage : undefined,
+    dbName = 'examon_supabase_auth',
+    storeName = 'kv'
+} = {}) {
+    const mem = new Map();
+    let dbPromise = null;
+
+    function openDb() {
+        if (!indexedDBRef || typeof indexedDBRef.open !== 'function') {
+            return Promise.resolve(null);
+        }
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve) => {
+            try {
+                const req = indexedDBRef.open(dbName, 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (db && !db.objectStoreNames.contains(storeName)) {
+                        db.createObjectStore(storeName);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => {
+                    dbPromise = null;
+                    resolve(null);
+                };
+                req.onblocked = () => resolve(null);
+            } catch (_) {
+                dbPromise = null;
+                resolve(null);
+            }
+        });
+        return dbPromise;
+    }
+
+    async function runTx(mode, op, fallback = undefined) {
+        const db = await openDb();
+        if (!db) return fallback;
+        return new Promise((resolve) => {
+            try {
+                const tx = db.transaction(storeName, mode);
+                const store = tx.objectStore(storeName);
+                const req = op(store);
+                if (mode === 'readonly' && req) {
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => resolve(fallback);
+                } else {
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => resolve(fallback);
+                    tx.onabort = () => resolve(fallback);
+                }
+            } catch (_) {
+                resolve(fallback);
+            }
+        });
+    }
+
+    return {
+        async getItem(key) {
+            if (mem.has(key)) return mem.get(key);
+            const idbVal = await runTx('readonly', (s) => s.get(key));
+            if (idbVal !== undefined && idbVal !== null) {
+                const str = String(idbVal);
+                mem.set(key, str);
+                return str;
+            }
+            try {
+                const legacy = localStorageRef?.getItem?.(key);
+                if (legacy !== null && legacy !== undefined) {
+                    const str = String(legacy);
+                    mem.set(key, str);
+                    await runTx('readwrite', (s) => s.put(str, key));
+                    try {
+                        localStorageRef?.removeItem?.(key);
+                    } catch (_) {}
+                    return str;
+                }
+            } catch (_) {}
+            return null;
+        },
+
+        async setItem(key, value) {
+            const str = String(value);
+            mem.set(key, str);
+            await runTx('readwrite', (s) => s.put(str, key));
+            try {
+                localStorageRef?.removeItem?.(key);
+            } catch (_) {}
+        },
+
+        async removeItem(key) {
+            mem.delete(key);
+            await runTx('readwrite', (s) => s.delete(key));
+            try {
+                localStorageRef?.removeItem?.(key);
+            } catch (_) {}
+        },
+
+        async clear() {
+            mem.clear();
+            await runTx('readwrite', (s) => s.clear());
+        }
+    };
+}

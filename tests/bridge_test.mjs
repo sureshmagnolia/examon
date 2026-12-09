@@ -13,7 +13,8 @@ import {
     applySentinelsAndMerge,
     applyQueryConstraints,
     normalizeStoragePath,
-    buildRowPayload
+    buildRowPayload,
+    createAuthStorageAdapter
 } from '../supabase-bridge-core.js';
 
 import envHandler from '../api/env.js';
@@ -161,6 +162,96 @@ test('buildRowPayload produces exact schema columns for colleges and all subcoll
     );
     assert.deepEqual(Object.keys(printRow).sort(), ['college_id', 'data', 'doc_id', 'updated_at']);
     assert.equal(printRow.college_id, 'col_123');
+});
+
+function createMockIndexedDB(backingMap = new Map()) {
+    const objectStoreNames = {
+        contains: () => true
+    };
+    const db = {
+        objectStoreNames,
+        transaction(_storeName, mode) {
+            const tx = { oncomplete: null, onerror: null, onabort: null };
+            const finish = () => queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+            return {
+                get oncomplete() { return tx.oncomplete; },
+                set oncomplete(fn) { tx.oncomplete = fn; },
+                get onerror() { return tx.onerror; },
+                set onerror(fn) { tx.onerror = fn; },
+                get onabort() { return tx.onabort; },
+                set onabort(fn) { tx.onabort = fn; },
+                objectStore() {
+                    return {
+                        get(key) {
+                            const req = { result: backingMap.get(key), onsuccess: null, onerror: null };
+                            queueMicrotask(() => req.onsuccess && req.onsuccess());
+                            return req;
+                        },
+                        put(val, key) {
+                            backingMap.set(key, val);
+                            if (mode === 'readwrite') finish();
+                        },
+                        delete(key) {
+                            backingMap.delete(key);
+                            if (mode === 'readwrite') finish();
+                        },
+                        clear() {
+                            backingMap.clear();
+                            if (mode === 'readwrite') finish();
+                        }
+                    };
+                }
+            };
+        }
+    };
+    return {
+        open() {
+            const req = { result: db, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+            queueMicrotask(() => {
+                if (req.onupgradeneeded) req.onupgradeneeded();
+                if (req.onsuccess) req.onsuccess();
+            });
+            return req;
+        }
+    };
+}
+
+function createMockLocalStorage(initial = {}) {
+    const store = new Map(Object.entries(initial));
+    return {
+        getItem(k) { return store.has(k) ? store.get(k) : null; },
+        setItem(k, v) { store.set(k, String(v)); },
+        removeItem(k) { store.delete(k); },
+        clear() { store.clear(); }
+    };
+}
+
+test('createAuthStorageAdapter isolates auth tokens from localStorage.clear() and survives reload', async () => {
+    const idbBacking = new Map();
+    const idb = createMockIndexedDB(idbBacking);
+    const ls = createMockLocalStorage({ 'sb-demo-auth-token': '{"access_token":"legacy_jwt"}' });
+
+    const adapter = createAuthStorageAdapter({ indexedDBRef: idb, localStorageRef: ls });
+
+    // Legacy token in localStorage migrates into IDB and removes itself from localStorage
+    assert.equal(await adapter.getItem('sb-demo-auth-token'), '{"access_token":"legacy_jwt"}');
+    assert.equal(ls.getItem('sb-demo-auth-token'), null);
+
+    // Writing a refreshed session and clearing localStorage (like Replace Restore does) leaves auth intact
+    await adapter.setItem('sb-demo-auth-token', '{"access_token":"fresh_jwt"}');
+    ls.setItem('examRoomConfig', '[]');
+    ls.clear();
+    assert.equal(ls.getItem('examRoomConfig'), null);
+    assert.equal(await adapter.getItem('sb-demo-auth-token'), '{"access_token":"fresh_jwt"}');
+
+    // New adapter instance (simulating page reload) reads persisted token from IndexedDB
+    const reloadedAdapter = createAuthStorageAdapter({ indexedDBRef: idb, localStorageRef: ls });
+    assert.equal(await reloadedAdapter.getItem('sb-demo-auth-token'), '{"access_token":"fresh_jwt"}');
+
+    // Explicit clear removes persisted auth cleanly
+    await reloadedAdapter.clear();
+    const afterSignOut = createAuthStorageAdapter({ indexedDBRef: idb, localStorageRef: ls });
+    assert.equal(await afterSignOut.getItem('sb-demo-auth-token'), null);
 });
 
 test('applySentinelsAndMerge handles arrayUnion, arrayRemove, deleteField, serverTimestamp, and dot paths', () => {
