@@ -19,6 +19,7 @@ Single-college-per-deployment edition of **ExamFlow (`v12.8.86`)** and **ExamFlo
 1. Open your linked project in **Supabase Dashboard -> SQL Editor**.
 2. Paste the entire contents of [`supabase/schema.sql`](./supabase/schema.sql) and click **Run**.
    * Creates all PostgreSQL tables, GIN/B-tree indexes, Row-Level Security (RLS) policies, Realtime publication, and the private `examflow-storage` bucket.
+3. Then run the migrations in [`supabase/migrations/`](./supabase/migrations) in order (see **Upgrading to v12.9** below).
 
 ### Step 3: Enable Google Login (Supabase Auth) & Google Drive Backup
 1. In **Google Cloud Console -> APIs & Services -> Credentials**, open (or create) your Web OAuth 2.0 Client ID:
@@ -42,6 +43,38 @@ You can import an existing `ExamFlow_Full_Backup_*.json` in either of two ways:
   ```
 * **Option B (In-App Restore)**:
   Open `https://<your-vercel-project>.vercel.app`, click **Login with Google**, create your college workspace, and use the built-in **Restore Backup** or **Google Drive Restore** in ExamFlow Settings.
+
+---
+
+## Upgrading to v12.9 (Invigilation for ~100 faculty on the Free Tier)
+
+v12.9 makes invigilation bookings safe when many faculty act at once, and cuts Supabase traffic:
+
+* **Atomic bookings**: volunteering, cancelling, exchanges and unavailability are saved by Postgres functions
+  (`invig_apply_slot_ops`, `invig_apply_advance_unav_ops`) that lock the day's record, merge the change and
+  re-check *locked / admin-locked / slot full / exchange still open* on the server. Two people can no longer
+  overwrite each other's booking or overfill a slot; the one who loses gets a clear message.
+* **No staff-directory rewrite per booking**: faculty actions no longer re-upload the whole staff list
+  (which was then pushed to every open phone). Duty counts are derived from slots as before.
+* **Narrow realtime**: single-document listeners subscribe only to their own row.
+* **Fast access checks**: an indexed `college_members` table (kept in sync by triggers) replaces re-parsing
+  the staff JSON inside every RLS check.
+* **Lighter page**: `invigilation.html` uses a pre-built `invigilation.tailwind.css` (≈12 KB gzipped) instead
+  of compiling Tailwind in the browser (≈123 KB). Run `npm run build:css` after adding new Tailwind classes.
+* **Retention**: the daily cron also deletes activity logs older than `LOG_RETENTION_DAYS` (default 365,
+  `0` disables) and presence rows older than `PRESENCE_RETENTION_DAYS` (default 30).
+
+**Deploy in this order:**
+1. Supabase SQL Editor → run [`supabase/migrations/001_invigilation_scaling.sql`](./supabase/migrations/001_invigilation_scaling.sql)
+   (safe with the old app version still live).
+2. Deploy this version to Vercel.
+3. After faculty have reloaded the page (or the next day), run
+   [`supabase/migrations/002_restrict_faculty_direct_writes.sql`](./supabase/migrations/002_restrict_faculty_direct_writes.sql).
+   From then on faculty can only change their own entries through the functions above; only admins can write slot and
+   staff records directly.
+
+If step 1 is skipped the app keeps working with the old (non-atomic) saving and logs a warning in the console.
+If you ever re-run `schema.sql`, re-run the migrations afterwards (schema.sql re-creates the older, slower policies).
 
 ---
 
@@ -69,4 +102,11 @@ You can import an existing `ExamFlow_Full_Backup_*.json` in either of two ways:
 ```bash
 npm install
 npm test
+```
+
+Database and browser tests (need a local PostgreSQL you can `createdb` on):
+
+```bash
+npm run test:sql   # RPC rules, RLS, membership triggers, 30-way concurrent booking
+npm run test:e2e   # real invigilation.html in Chromium, several faculty at once (needs `pg` + `playwright`)
 ```

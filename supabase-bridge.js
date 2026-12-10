@@ -20,7 +20,8 @@ import {
     reconstructRowFromSelect,
     createAuthStorageAdapter,
     applyDocRealtimePayload,
-    applyCollectionRealtimePayloads
+    applyCollectionRealtimePayloads,
+    buildRealtimeFilter
 } from './supabase-bridge-core.js';
 
 const STORAGE_BUCKET = 'examflow-storage';
@@ -598,6 +599,36 @@ async function fetchCollectionRows(info, constraints = []) {
     return applyQueryConstraints(rawRows, constraints);
 }
 
+/**
+ * Calls a Postgres function (Supabase RPC). Throws an Error carrying
+ * `code`, `status` and `isNetworkError` so callers can tell an offline
+ * failure (retry later) from a server rejection (show to the user).
+ */
+export async function rpc(fnName, params = {}) {
+    const sb = getSupabase();
+    let result;
+    try {
+        result = await sb.rpc(fnName, params);
+    } catch (err) {
+        const e = new Error(err?.message || 'Network error');
+        e.isNetworkError = true;
+        throw e;
+    }
+    const { data, error, status } = result || {};
+    if (error) {
+        const e = new Error(error.message || `RPC ${fnName} failed`);
+        e.code = error.code || '';
+        e.status = status;
+        e.details = error.details;
+        e.hint = error.hint;
+        const msg = String(error.message || '');
+        e.isNetworkError = !status || /Failed to fetch|NetworkError|Load failed|network/i.test(msg);
+        e.isMissingFunction = error.code === 'PGRST202' || status === 404;
+        throw e;
+    }
+    return data;
+}
+
 export async function getDocs(colOrQuery) {
     const info = colOrQuery._info;
     const constraints = colOrQuery._kind === 'query' ? colOrQuery._constraints : [];
@@ -701,9 +732,9 @@ export function onSnapshot(target, onNext, onError) {
     emitCurrent();
 
     const channelName = `examon_rt_${info.table}_${++_realtimeSeq}`;
-    const filter = info.collegeId
-        ? (info.table === 'colleges' ? `id=eq.${info.collegeId}` : `college_id=eq.${info.collegeId}`)
-        : undefined;
+    // Document listeners filter on the row's primary key so a phone listening to
+    // system_data/slots is not sent every staff-directory change (egress saver).
+    const filter = buildRealtimeFilter(info, isDoc);
 
     const channel = sb
         .channel(channelName)

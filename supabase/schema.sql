@@ -1,7 +1,10 @@
 -- ============================================================================
 -- Examon (ExamFlow + Invigilation Portal) — Supabase PostgreSQL Schema & RLS
 -- Single-College-Per-Deployment Architecture (Vercel + Marketplace Supabase)
--- Run this once in your Supabase SQL Editor before first deployment/import.
+-- Run this once in your Supabase SQL Editor before first deployment/import,
+-- then run every file in supabase/migrations/ in order (001, 002, ...).
+-- NOTE: re-running this file restores the original (slower) RLS helpers and
+-- policies — re-run the migrations afterwards.
 -- ============================================================================
 
 -- 1. CORE TABLES

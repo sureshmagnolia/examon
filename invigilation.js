@@ -1,9 +1,10 @@
 import {
     getAuth, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, onAuthStateChanged,
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove, deleteField, collection, query, where, getDocs, orderBy, documentId, selectFields, onSnapshot, serverTimestamp, limit, startAfter, endBefore, limitToLast, writeBatch,
-    initializeAppCheck, ReCaptchaV3Provider, getApp
+    initializeAppCheck, ReCaptchaV3Provider, getApp, rpc
 } from "./supabase-bridge.js";
-import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists, getGeneralUnavailabilityOptions, resolveDayClickTarget } from "./supabase-bridge-core.js";
+import { findPreviousSlotKeys, parseSlotKeyToIsoDate, hasEmailMatch, deduplicateStaffByEmail, mergeUniqueStaffLists, getGeneralUnavailabilityOptions, resolveDayClickTarget,
+    applySlotOps, computeSlotOps, computeAdvanceUnavOps, slotOp, describeSlotRejection } from "./supabase-bridge-core.js";
 
 // --- INITIALIZE APP CHECK ---
 const app = getApp(); 
@@ -191,6 +192,7 @@ const invigCloudSyncState = {
     retryTimer: null,
     successTimer: null,
     slotKeys: new Set(),
+    slotOps: [], // [{ key, ops }] explicit faculty/admin ops queued while offline (replayed atomically)
     fullSlotsMode: null, // null | 'FORCE_OVERWRITE' | 'SYSTEM_WIPE'
     staff: false,
     staffOverwrite: false,
@@ -207,7 +209,7 @@ function getInvigPendingStorageKey(cid = currentCollegeId) {
 }
 
 function invigHasPendingType(type) {
-    if (type === 'slots') return Boolean(invigCloudSyncState.fullSlotsMode) || invigCloudSyncState.slotKeys.size > 0;
+    if (type === 'slots') return Boolean(invigCloudSyncState.fullSlotsMode) || invigCloudSyncState.slotKeys.size > 0 || invigCloudSyncState.slotOps.length > 0;
     if (type === 'staff') return invigCloudSyncState.staff || invigCloudSyncState.deletedStaffEmails.size > 0;
     if (type === 'advanceUnav') return invigCloudSyncState.advanceUnav || invigCloudSyncState.advanceUnavDates.size > 0;
     return false;
@@ -234,6 +236,7 @@ function persistInvigPendingSyncState() {
         localStorage.setItem(storageKey, JSON.stringify({
             lastError: invigCloudSyncState.lastError || '',
             slotKeys: Array.from(invigCloudSyncState.slotKeys),
+            slotOps: invigCloudSyncState.slotOps,
             fullSlotsMode: invigCloudSyncState.fullSlotsMode,
             staff: Boolean(invigCloudSyncState.staff),
             staffOverwrite: Boolean(invigCloudSyncState.staffOverwrite),
@@ -250,6 +253,9 @@ function persistInvigPendingSyncState() {
 
 function hydrateInvigPendingSyncState(cid) {
     invigCloudSyncState.slotKeys.clear();
+    invigCloudSyncState.slotOps = [];
+    invigSlotBase.clear();
+    advanceUnavBase = {};
     invigCloudSyncState.fullSlotsMode = null;
     invigCloudSyncState.staff = false;
     invigCloudSyncState.staffOverwrite = false;
@@ -271,6 +277,9 @@ function hydrateInvigPendingSyncState(cid) {
         if (raw) {
             const p = JSON.parse(raw);
             (p.slotKeys || []).forEach(k => { if (k) invigCloudSyncState.slotKeys.add(k); });
+            (Array.isArray(p.slotOps) ? p.slotOps : []).forEach(item => {
+                if (item && item.key && Array.isArray(item.ops) && item.ops.length > 0) invigCloudSyncState.slotOps.push({ key: item.key, ops: item.ops });
+            });
             invigCloudSyncState.fullSlotsMode = p.fullSlotsMode || null;
             invigCloudSyncState.staff = Boolean(p.staff);
             invigCloudSyncState.staffOverwrite = Boolean(p.staffOverwrite);
@@ -341,7 +350,11 @@ function renderInvigSyncBanner(forcedMode = null, customText = null) {
 
     const parts = [];
     if (invigCloudSyncState.fullSlotsMode) parts.push('All Slots');
-    else invigCloudSyncState.slotKeys.forEach(k => parts.push(`Slot (${k})`));
+    else {
+        const pendingSlotKeys = new Set(invigCloudSyncState.slotKeys);
+        invigCloudSyncState.slotOps.forEach(p => pendingSlotKeys.add(p.key));
+        pendingSlotKeys.forEach(k => parts.push(`Slot (${k})`));
+    }
     if (invigHasPendingType('staff')) parts.push('Staff Directory');
     if (invigHasPendingType('advanceUnav')) parts.push('Advance Leave');
     if (invigCloudSyncState.addAccess.size > 0 || invigCloudSyncState.removeAccess.size > 0) parts.push('Portal Access');
@@ -411,6 +424,274 @@ async function invigCloudOp(opOrPromise, stepLabel = 'Cloud update', timeoutMs =
         if (timerId) clearTimeout(timerId);
         if (onOffline) window.removeEventListener('offline', onOffline);
     }
+}
+
+// =========================================================================
+// ⚛️ ATOMIC SLOT SYNC (see supabase/migrations/001_invigilation_scaling.sql)
+// Changes are sent as small ops ("add me to assigned", "remove X from
+// exchangeRequests") to public.invig_apply_slot_ops, which locks the day's
+// row, merges with whatever other faculty saved meanwhile, and enforces the
+// lock / admin-lock / capacity / exchange rules on the server. This replaces
+// the old read-whole-shard → overwrite-whole-shard pattern that lost bookings
+// when two people acted at the same time.
+// =========================================================================
+const invigSlotBase = new Map();      // slotKey -> JSON of the slot as last seen in the cloud
+const invigSlotInflight = new Map();  // slotKey -> number of writes in flight
+let advanceUnavBase = {};             // 'DD.MM.YYYY' -> JSON of the date entry as last seen in the cloud
+const invigAdvInflight = new Map();   // 'DD.MM.YYYY' -> number of writes in flight
+let invigAtomicRpcUnavailable = false; // true when migration 001 has not been run yet (legacy fallback)
+
+function invigCloneJson(v) {
+    return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+}
+
+function invigWriterShardId(key) {
+    try {
+        const [dRaw] = String(key || '').split(' | ');
+        const parts = dRaw.replace(/-/g, '.').split('.');
+        if (parts.length < 3) return "unknown";
+        return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    } catch (e) { return "unknown"; }
+}
+
+function invigCanUseAtomicSlots(key) {
+    return !invigAtomicRpcUnavailable && /^(\d{1,4}-\d{2}-\d{2}|unknown)$/.test(invigWriterShardId(key));
+}
+
+function invigSlotIsDirty(key) {
+    if ((invigSlotInflight.get(key) || 0) > 0) return true;
+    if (invigCloudSyncState.slotKeys.has(key)) return true;
+    return invigCloudSyncState.slotOps.some(p => p.key === key);
+}
+
+function invigRememberCloudSlot(key, slot) {
+    if (slot === undefined || slot === null) invigSlotBase.delete(key);
+    else invigSlotBase.set(key, JSON.stringify(slot));
+}
+
+function invigGetBaseSlot(key) {
+    const raw = invigSlotBase.get(key);
+    return raw === undefined ? undefined : JSON.parse(raw);
+}
+
+// Take the cloud copy of a slot unless this device holds unsynced edits for it.
+function invigAdoptCloudSlot(key, cloudSlot) {
+    if (invigSlotIsDirty(key)) return false;
+    if (cloudSlot === undefined || cloudSlot === null) {
+        delete invigilationSlots[key];
+        invigSlotBase.delete(key);
+    } else {
+        invigilationSlots[key] = cloudSlot;
+        invigRememberCloudSlot(key, cloudSlot);
+    }
+    return true;
+}
+
+function invigApplyServerSlotResult(key, res) {
+    const exists = Boolean(res) && res.exists !== false && res.slot !== null && res.slot !== undefined;
+    let local = exists ? invigCloneJson(res.slot) : undefined;
+    if (exists) invigRememberCloudSlot(key, res.slot);
+    else invigSlotBase.delete(key);
+    // Keep showing changes that are still queued offline for this slot.
+    invigCloudSyncState.slotOps.forEach(p => {
+        if (p.key !== key) return;
+        const next = applySlotOps(local, p.ops);
+        local = next === null ? undefined : next;
+    });
+    if (local === undefined) delete invigilationSlots[key];
+    else invigilationSlots[key] = local;
+    try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+}
+
+function invigIsOfflineError(e) {
+    if (!navigator.onLine) return true;
+    if (!e) return false;
+    if (e.isNetworkError) return true;
+    return ['CLOUD_OFFLINE', 'CLOUD_CONNECTION_LOST', 'CLOUD_TIMEOUT'].includes(e.code);
+}
+
+function invigSendSlotOps(key, ops) {
+    return invigCloudOp(() => rpc('invig_apply_slot_ops', {
+        p_college_id: currentCollegeId,
+        p_shard_id: invigWriterShardId(key),
+        p_slot_key: key,
+        p_ops: ops
+    }), `saving slot (${key})`, 20000);
+}
+
+function invigRefreshAfterSlotChange() {
+    try {
+        if (isAdmin) {
+            if (typeof renderSlotsGridAdmin === 'function') renderSlotsGridAdmin();
+        } else if (currentUser) {
+            if (typeof renderStaffCalendar === 'function') renderStaffCalendar(currentUser.email);
+            if (typeof renderExchangeMarket === 'function') renderExchangeMarket(currentUser.email);
+            if (typeof renderStaffUpcomingSummary === 'function') renderStaffUpcomingSummary(currentUser.email);
+        }
+    } catch (e) { console.warn('Slot UI refresh warning:', e); }
+}
+
+/**
+ * Applies explicit ops to one slot: instant local update, then an atomic
+ * server-side merge. Offline → queued and replayed later.
+ * Returns { ok, code?, queued? }. On a server rejection (slot full, locked,
+ * exchange already taken...) the cloud copy is restored and the user is told.
+ */
+async function invigCommitSlotOps(key, ops, options = {}) {
+    if (!Array.isArray(ops) || ops.length === 0) return { ok: true, changed: false };
+    const optimistic = applySlotOps(invigilationSlots[key], ops);
+    if (optimistic === null) delete invigilationSlots[key];
+    else invigilationSlots[key] = optimistic;
+    try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+    return invigPushSlotOps(key, ops, options);
+}
+
+async function invigPushSlotOps(key, ops, options = {}) {
+    if (!invigCanUseAtomicSlots(key)) {
+        const ok = await syncSlotsToCloud(key, { legacyOnly: true, fromRetry: options.fromRetry });
+        return { ok, legacy: true };
+    }
+    invigSlotInflight.set(key, (invigSlotInflight.get(key) || 0) + 1);
+    updateSyncStatus("Saving...", "neutral");
+    try {
+        const res = await invigSendSlotOps(key, ops);
+        invigApplyServerSlotResult(key, res);
+        updateSyncStatus("Synced", "success");
+        if (!res || !res.ok) {
+            invigRefreshAfterSlotChange();
+            if (!options.quiet) await UiModal.alert(describeSlotRejection(res && res.code));
+            return { ok: false, code: res && res.code };
+        }
+        if (typeof window.triggerReactiveDriveSync === 'function') window.triggerReactiveDriveSync();
+        return { ok: true, changed: res.changed !== false };
+    } catch (e) {
+        if (e && e.isMissingFunction) {
+            console.warn('⚠️ invig_apply_slot_ops not found — run supabase/migrations/001_invigilation_scaling.sql. Using legacy slot sync.');
+            invigAtomicRpcUnavailable = true;
+            const ok = await syncSlotsToCloud(key, { legacyOnly: true, fromRetry: options.fromRetry });
+            return { ok, legacy: true };
+        }
+        if (invigIsOfflineError(e)) {
+            updateSyncStatus("Save Failed", "error");
+            if (options.fromRetry) return { ok: false, offline: true, error: e };
+            const wasFirstFail = !invigCloudSyncState.failedOnce;
+            invigCloudSyncState.slotOps.push({ key, ops });
+            invigCloudSyncState.failedOnce = true;
+            invigCloudSyncState.lastError = e.message || 'Offline';
+            persistInvigPendingSyncState();
+            renderInvigSyncBanner('failed');
+            if (wasFirstFail && !options.quiet && typeof UiModal !== 'undefined') {
+                UiModal.alert(`⚠️ Saved locally only — Cloud sync failed:\n${invigCloudSyncState.lastError}\n\nYour change is kept on this device and will sync automatically when internet returns. If the slot fills up in the meantime you will be told.`);
+            }
+            return { ok: true, queued: true, offline: true };
+        }
+        console.error('Atomic slot update failed:', e);
+        updateSyncStatus("Save Failed", "error");
+        const base = invigGetBaseSlot(key);
+        if (base !== undefined) invigilationSlots[key] = base;
+        try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
+        invigRefreshAfterSlotChange();
+        if (!options.quiet) await UiModal.alert(`⚠️ Could not save this change: ${e.message || e}`);
+        return { ok: false, code: e.code || 'ERROR', error: e };
+    } finally {
+        const n = (invigSlotInflight.get(key) || 1) - 1;
+        if (n <= 0) invigSlotInflight.delete(key); else invigSlotInflight.set(key, n);
+    }
+}
+
+// Replays ops queued while offline, in order. Each is merged on the server,
+// so a slot that filled up meanwhile is reported instead of overbooked.
+async function invigReplayQueuedSlotOps() {
+    const rejected = [];
+    while (invigCloudSyncState.slotOps.length > 0) {
+        const item = invigCloudSyncState.slotOps.shift();
+        const res = await invigPushSlotOps(item.key, item.ops, { fromRetry: true, quiet: true });
+        if (res.offline) {
+            invigCloudSyncState.slotOps.unshift(item);
+            persistInvigPendingSyncState();
+            throw res.error || new Error('Still offline.');
+        }
+        persistInvigPendingSyncState();
+        if (!res.ok) rejected.push(`• ${item.key}: ${describeSlotRejection(res.code)}`);
+    }
+    if (rejected.length > 0) {
+        invigRefreshAfterSlotChange();
+        await UiModal.alert(`Some changes made while offline could not be applied:\n\n${rejected.join('\n')}`);
+    }
+}
+
+function invigAdvDateIsDirty(date) {
+    if ((invigAdvInflight.get(date) || 0) > 0) return true;
+    if (invigCloudSyncState.advanceUnavDates.has(date)) return true;
+    return invigCloudSyncState.advanceUnav && invigCloudSyncState.advanceUnavDates.size === 0;
+}
+
+// Atomic save of one date's advance unavailability. Returns false when the RPC
+// is not installed yet (caller falls back to the legacy merge-and-overwrite).
+async function invigSaveAdvanceDateAtomic(dateStr) {
+    if (invigAtomicRpcUnavailable) return false;
+    invigAdvInflight.set(dateStr, (invigAdvInflight.get(dateStr) || 0) + 1);
+    try {
+        // Baseline = the cloud copy this device's view was built from. If unknown, treat it as
+        // empty: the diff then only ADDS this device's entries and can never remove someone else's.
+        const baseEntry = Object.prototype.hasOwnProperty.call(advanceUnavBase, dateStr)
+            ? JSON.parse(advanceUnavBase[dateStr])
+            : undefined;
+        const ops = computeAdvanceUnavOps(dateStr, baseEntry, advanceUnavailability[dateStr]);
+        if (ops.length === 0) return true;
+        let res;
+        try {
+            res = await invigCloudOp(() => rpc('invig_apply_advance_unav_ops', {
+                p_college_id: currentCollegeId,
+                p_ops: ops
+            }), 'saving advance unavailability', 20000);
+        } catch (e) {
+            if (e && e.isMissingFunction) {
+                console.warn('⚠️ invig_apply_advance_unav_ops not found — run supabase/migrations/001_invigilation_scaling.sql. Using legacy sync.');
+                invigAtomicRpcUnavailable = true;
+                return false;
+            }
+            throw e;
+        }
+        if (res && res.dates) {
+            Object.keys(res.dates).forEach(d => {
+                advanceUnavailability[d] = res.dates[d];
+                advanceUnavBase[d] = JSON.stringify(res.dates[d]);
+            });
+        }
+        if (!res || !res.ok) {
+            if (Object.prototype.hasOwnProperty.call(advanceUnavBase, dateStr)) {
+                advanceUnavailability[dateStr] = JSON.parse(advanceUnavBase[dateStr]);
+            }
+            await UiModal.alert(describeSlotRejection(res && res.code));
+        }
+        try { localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(advanceUnavailability || {})); } catch (_) {}
+        return true;
+    } finally {
+        const n = (invigAdvInflight.get(dateStr) || 1) - 1;
+        if (n <= 0) invigAdvInflight.delete(dateStr); else invigAdvInflight.set(dateStr, n);
+    }
+}
+
+// Slots/leave restored from this device's cache were last saved from a cloud copy, so they
+// are the right baseline for computing "what did I change" (unless edits are still pending).
+function invigSeedBaselinesFromLocalCache() {
+    Object.keys(invigilationSlots || {}).forEach(k => {
+        if (!invigSlotBase.has(k) && !invigSlotIsDirty(k)) invigRememberCloudSlot(k, invigilationSlots[k]);
+    });
+    Object.keys(advanceUnavailability || {}).forEach(d => {
+        if (!Object.prototype.hasOwnProperty.call(advanceUnavBase, d) && !invigAdvDateIsDirty(d)) {
+            advanceUnavBase[d] = JSON.stringify(advanceUnavailability[d]);
+        }
+    });
+}
+
+function invigBuildAssignmentMeta(source) {
+    return {
+        source: source,
+        timestamp: new Date().toISOString(),
+        by: currentUser ? currentUser.email : 'System'
+    };
 }
 
 function getDeletedStaffSet() {
@@ -526,11 +807,23 @@ window.retryPendingInvigSyncs = async function({ manual = false } = {}) {
         }
         if (invigHasPendingType('advanceUnav')) {
             const dates = Array.from(invigCloudSyncState.advanceUnavDates);
-            const ok = await saveAdvanceUnavailability(dates.length === 1 ? dates[0] : null, { fromRetry: true });
-            if (!ok) throw new Error(invigCloudSyncState.lastError || 'Advance leave sync retry failed.');
+            if (dates.length > 0 && !(invigCloudSyncState.advanceUnav && dates.length === 0)) {
+                for (const d of dates) {
+                    const ok = await saveAdvanceUnavailability(d, { fromRetry: true });
+                    if (!ok) throw new Error(invigCloudSyncState.lastError || 'Advance leave sync retry failed.');
+                    invigCloudSyncState.advanceUnavDates.delete(d);
+                    persistInvigPendingSyncState();
+                }
+            } else {
+                const ok = await saveAdvanceUnavailability(null, { fromRetry: true });
+                if (!ok) throw new Error(invigCloudSyncState.lastError || 'Advance leave sync retry failed.');
+            }
             invigCloudSyncState.advanceUnav = false;
             invigCloudSyncState.advanceUnavDates.clear();
             persistInvigPendingSyncState();
+        }
+        if (invigCloudSyncState.slotOps.length > 0) {
+            await invigReplayQueuedSlotOps();
         }
         if (invigCloudSyncState.fullSlotsMode) {
             const mode = invigCloudSyncState.fullSlotsMode;
@@ -916,8 +1209,7 @@ window.ensureHistoricalSlotsRange = async function(fromIso, toIsoExclusive = nul
         const { slots } = parseShardMapFromDocs(snap);
         let added = 0;
         Object.keys(slots).forEach(k => {
-            if (invigHasPendingType('slots') && invigCloudSyncState.slotKeys.has(k)) return;
-            invigilationSlots[k] = slots[k];
+            if (!invigAdoptCloudSlot(k, slots[k])) return;
             added++;
         });
         if (!window._invigLoadedFromIso || (fromIso && fromIso < window._invigLoadedFromIso)) {
@@ -959,10 +1251,7 @@ window.ensureAllHistoricalSlotsLoaded = async function() {
             : shardsRef;
         const snap = await getDocs(q);
         const { slots } = parseShardMapFromDocs(snap);
-        Object.keys(slots).forEach(k => {
-            if (invigHasPendingType('slots') && invigCloudSyncState.slotKeys.has(k)) return;
-            invigilationSlots[k] = slots[k];
-        });
+        Object.keys(slots).forEach(k => { invigAdoptCloudSlot(k, slots[k]); });
         window._invigLoadedAllHistoricalSlots = true;
         window._invigLoadedFromIso = '0000-01-01';
         try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
@@ -1076,14 +1365,16 @@ function setupLiveSync(collegeId, mode) {
         }
     } catch (_) {}
 
+    invigSeedBaselinesFromLocalCache();
+
     if (needPastFetch && hotCutoffIso > ayStartIso) {
         const pastQuery = (typeof documentId === 'function')
             ? query(shardsRef, where(documentId(), '>=', ayStartIso), where(documentId(), '<', hotCutoffIso))
             : shardsRef;
         getDocs(pastQuery).then((pastSnap) => {
-            if (invigHasPendingType('slots')) return;
+            if (invigCloudSyncState.fullSlotsMode) return;
             const { slots: pastSlots } = parseShardMapFromDocs(pastSnap);
-            Object.keys(pastSlots).forEach(k => { invigilationSlots[k] = pastSlots[k]; });
+            Object.keys(pastSlots).forEach(k => { invigAdoptCloudSlot(k, pastSlots[k]); });
             try {
                 localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
                 localStorage.setItem(pastCacheKey, JSON.stringify({ ayLabel: ayObj.label, fetchedAt: Date.now(), cachedBeforeIso: hotCutoffIso }));
@@ -1100,8 +1391,8 @@ function setupLiveSync(collegeId, mode) {
       slotsUnsubscribe = onSnapshot(hotShardsQuery, (querySnap) => {
           const { slots: hotSlots, shardCount } = parseShardMapFromDocs(querySnap);
 
-          if (invigHasPendingType('slots')) {
-              console.warn("🛡️ Listener Guard: Skipping cloud slots snapshot while local offline slot edits are pending sync.");
+          if (invigCloudSyncState.fullSlotsMode) {
+              console.warn("🛡️ Listener Guard: Skipping cloud slots snapshot while a full local slot overwrite is pending sync.");
               return;
           }
 
@@ -1122,9 +1413,17 @@ function setupLiveSync(collegeId, mode) {
           const merged = {};
           Object.keys(invigilationSlots).forEach(k => {
               const sid = getSlotShardIdLocal(k);
-              if (sid < hotCutoffIso) merged[k] = invigilationSlots[k];
+              // Keep past slots, and any slot with local changes still being saved
+              if (sid < hotCutoffIso || invigSlotIsDirty(k)) merged[k] = invigilationSlots[k];
           });
-          Object.assign(merged, hotSlots);
+          Object.keys(hotSlots).forEach(k => {
+              if (invigSlotIsDirty(k)) return;
+              merged[k] = hotSlots[k];
+              invigRememberCloudSlot(k, hotSlots[k]);
+          });
+          Array.from(invigSlotBase.keys()).forEach(k => {
+              if (!(k in hotSlots) && getSlotShardIdLocal(k) >= hotCutoffIso && !invigSlotIsDirty(k)) invigSlotBase.delete(k);
+          });
 
           invigilationSlots = merged;
           try { localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots)); } catch (_) {}
@@ -1151,10 +1450,23 @@ function setupLiveSync(collegeId, mode) {
                     }
                 });
             });
-            if (!invigHasPendingType('advanceUnav')) {
-                advanceUnavailability = rawUnavail;
-            } else {
+            if (invigCloudSyncState.advanceUnav && invigCloudSyncState.advanceUnavDates.size === 0) {
                 console.warn("🛡️ Listener Guard: Preserving pending local advanceUnavailability until retry finishes.");
+            } else {
+                // Adopt the cloud copy date by date, keeping dates with unsynced local edits
+                const nextUnav = {};
+                const allDates = new Set([...Object.keys(rawUnavail), ...Object.keys(advanceUnavailability || {})]);
+                allDates.forEach(d => {
+                    if (invigAdvDateIsDirty(d)) {
+                        if (advanceUnavailability[d]) nextUnav[d] = advanceUnavailability[d];
+                    } else {
+                        if (rawUnavail[d]) nextUnav[d] = rawUnavail[d];
+                        if (rawUnavail[d]) advanceUnavBase[d] = JSON.stringify(rawUnavail[d]);
+                        else delete advanceUnavBase[d];
+                    }
+                });
+                advanceUnavailability = nextUnav;
+                try { localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(advanceUnavailability)); } catch (_) {}
             }
 
             // 🚀 AUTO-MIGRATION CHECK
@@ -3480,8 +3792,45 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
             allowEmptySlotsSyncUntil = Date.now() + 8000;
         }
 
-        if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
-            // --- OPTIMIZED SURGICAL SHARD UPDATE (Network-Guarded) ---
+        if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE"
+            && !options.legacyOnly && invigCanUseAtomicSlots(affectedKey)) {
+            // --- ATOMIC SURGICAL UPDATE: send only what changed vs. the cloud copy; server merges ---
+            invigSlotInflight.set(affectedKey, (invigSlotInflight.get(affectedKey) || 0) + 1);
+            let atomicFallback = false;
+            try {
+                let base = invigGetBaseSlot(affectedKey);
+                if (base === undefined) {
+                    const baseShardRef = doc(db, "colleges", currentCollegeId, "slots_daily", invigWriterShardId(affectedKey));
+                    const baseSnap = await invigCloudOp(getDoc(baseShardRef), `reading slot (${affectedKey})`, 20000);
+                    const baseShard = baseSnap.exists() ? JSON.parse(baseSnap.data().data || '{}') : {};
+                    base = baseShard[affectedKey];
+                }
+                const ops = computeSlotOps(base, invigilationSlots[affectedKey]);
+                if (ops.length > 0) {
+                    let res;
+                    try {
+                        res = await invigSendSlotOps(affectedKey, ops);
+                    } catch (rpcErr) {
+                        if (!(rpcErr && rpcErr.isMissingFunction)) throw rpcErr;
+                        console.warn('⚠️ invig_apply_slot_ops not found — run supabase/migrations/001_invigilation_scaling.sql. Using legacy slot sync.');
+                        invigAtomicRpcUnavailable = true;
+                        atomicFallback = true;
+                    }
+                    if (res) {
+                        invigApplyServerSlotResult(affectedKey, res);
+                        if (!res.ok) {
+                            invigRefreshAfterSlotChange();
+                            if (typeof UiModal !== 'undefined') UiModal.alert(describeSlotRejection(res.code));
+                        }
+                    }
+                }
+            } finally {
+                const n = (invigSlotInflight.get(affectedKey) || 1) - 1;
+                if (n <= 0) invigSlotInflight.delete(affectedKey); else invigSlotInflight.set(affectedKey, n);
+            }
+            if (atomicFallback) return syncSlotsToCloud(affectedKey, { ...options, legacyOnly: true });
+        } else if (affectedKey && affectedKey !== "FORCE_OVERWRITE" && affectedKey !== "SYSTEM_WIPE") {
+            // --- LEGACY SURGICAL SHARD UPDATE (used only until migration 001 is applied) ---
             const batch = writeBatch(db);
             const shardId = getShardId(affectedKey);
             const shardRef = doc(db, "colleges", currentCollegeId, "slots_daily", shardId);
@@ -3586,6 +3935,7 @@ window.syncSlotsToCloud = async function syncSlotsToCloud(affectedKey = null, op
 
                 await invigCloudOp(chunkBatch.commit(), 'saving daily slot batch', 25000);
             }
+            invigSlotBase.clear(); // baselines re-learned from the next cloud snapshot / fetched on demand
         }
 
         if (!options.fromRetry) {
@@ -4086,6 +4436,13 @@ async function saveAdvanceUnavailability(affectedDate = null, options = {}) { //
             localStorage.setItem('invigAdvanceUnavailability', JSON.stringify(advanceUnavailability || {}));
         } catch (_) {}
 
+        // ⚛️ Atomic per-date save (server merges with other faculty's concurrent leave entries)
+        let savedAtomically = false;
+        if (affectedDate && affectedDate !== "FORCE_OVERWRITE") {
+            savedAtomically = await invigSaveAdvanceDateAtomic(affectedDate);
+        }
+
+        if (!savedAtomically) {
         const ref = doc(db, "colleges", currentCollegeId, "system_data", "slots");
         const cloudSnap = await invigCloudOp(getDoc(ref), 'reading advance unavailability', 20000);
         const cloudUnav = cloudSnap.exists() ? JSON.parse(cloudSnap.data().invigAdvanceUnavailability || '{}') : {};
@@ -4120,6 +4477,9 @@ async function saveAdvanceUnavailability(affectedDate = null, options = {}) { //
             'saving advance unavailability',
             20000
         );
+        advanceUnavBase = {};
+        Object.keys(advanceUnavailability || {}).forEach(d => { advanceUnavBase[d] = JSON.stringify(advanceUnavailability[d]); });
+        } // end legacy merge-and-overwrite path
         if (!options.fromRetry) {
             if (affectedDate && affectedDate !== "FORCE_OVERWRITE") invigCloudSyncState.advanceUnavDates.delete(affectedDate);
             else {
@@ -4383,17 +4743,15 @@ window.cancelDuty = async function (key, email, isLocked) {
     }
 
     if (await UiModal.confirm("Cancel duty?")) {
-        invigilationSlots[key].assigned = invigilationSlots[key].assigned.filter(e => e !== email);
+        const ops = [slotOp.arrRemove('assigned', email)];
         // 🛡️ [CLEANUP FIX]: Remove from exchange market immediately if cancelled
-        if (invigilationSlots[key].exchangeRequests) {
-            invigilationSlots[key].exchangeRequests = invigilationSlots[key].exchangeRequests.filter(e => e !== email);
+        if ((invigilationSlots[key].exchangeRequests || []).some(e => String(e).toLowerCase() === String(email).toLowerCase())) {
+            ops.push(slotOp.arrRemove('exchangeRequests', email));
         }
-        const me = staffData.find(s => s.email === email);
-        if (me && me.dutiesAssigned > 0) me.dutiesAssigned--;
-        logActivity("Duty Cancelled", `${getNameFromEmail(email)} cancelled duty for ${key}.`);
-        await syncSlotsToCloud(key); // FIX: Passing key allows the cancellation to persist in cloud
-        await syncStaffToCloud();
+        const res = await invigCommitSlotOps(key, ops);
+        if (res.ok) logActivity("Duty Cancelled", `${getNameFromEmail(email)} cancelled duty for ${key}.`);
         window.closeModal('day-detail-modal');
+        if (!isAdmin && typeof renderStaffCalendar === 'function') renderStaffCalendar(email);
     }
 }
 function toggleUnavDetails() {
@@ -4424,9 +4782,8 @@ window.setAvailability = async function (key, email, isAvailable) {
 
     if (isAvailable) {
         if (await UiModal.confirm("Mark available?")) {
-            invigilationSlots[key].unavailable = invigilationSlots[key].unavailable.filter(u => (typeof u === 'string' ? u !== email : u.email !== email));
-            logActivity("Marked Available", `${getNameFromEmail(email)} marked as available for ${key}.`);
-            await syncSlotsToCloud(key); // FIX: Passing key ensures availability status syncs correctly
+            const res = await invigCommitSlotOps(key, [slotOp.arrRemove('unavailable', email)]);
+            if (res.ok) logActivity("Marked Available", `${getNameFromEmail(email)} marked as available for ${key}.`);
 
             // *** FIX: Update List Live ***
             if (typeof renderStaffUpcomingSummary === 'function') renderStaffUpcomingSummary(email);
@@ -4498,11 +4855,9 @@ window.confirmUnavailable = async function () {
             }
             await saveAdvanceUnavailability(dateStr); // FIX: Make addition authoritative
         } else {
-            if (!invigilationSlots[key].unavailable) invigilationSlots[key].unavailable = [];
-            invigilationSlots[key].unavailable = invigilationSlots[key].unavailable.filter(u => (typeof u === 'string' ? u !== email : u.email !== email));
-            invigilationSlots[key].unavailable.push(entry);
-            await logActivity("Session Unavailability", `${markedBy} marked ${getNameFromEmail(email)} unavailable for ${key}.`);
-            await syncSlotsToCloud(key); // FIX: Ensure unavailability is saved correctly
+            // ⚛️ Atomic: replaces any previous entry for this email on the server
+            const res = await invigCommitSlotOps(key, [slotOp.arrAdd('unavailable', entry)]);
+            if (res.ok) logActivity("Session Unavailability", `${markedBy} marked ${getNameFromEmail(email)} unavailable for ${key}.`);
         }
 
         // Cleanup & Success
@@ -4596,6 +4951,8 @@ window.calculateSlotsFromSchedule = async function () {
         if (Object.keys(cloudSlots).length > 0) {
             // 3. Update Local State
             invigilationSlots = cloudSlots;
+            invigSlotBase.clear();
+            Object.keys(cloudSlots).forEach(k => invigRememberCloudSlot(k, cloudSlots[k]));
             window._invigLoadedAllHistoricalSlots = true;
             window._invigLoadedFromIso = '0000-01-01';
             localStorage.setItem('examInvigilationSlots', JSON.stringify(invigilationSlots));
@@ -5950,24 +6307,21 @@ async function volunteer(key, email) {
         const originalOwner = slot.exchangeRequests[0];
 
         if (await UiModal.confirm(`Accept duty exchange from ${getNameFromEmail(originalOwner)}?`)) {
-            // Remove Original
-            slot.assigned = slot.assigned.filter(e => e !== originalOwner);
-            slot.exchangeRequests = slot.exchangeRequests.filter(e => e !== originalOwner);
-
-            // Update Original Owner Stats
-            const ownerObj = staffData.find(s => s.email === originalOwner);
-            if (ownerObj && ownerObj.dutiesAssigned > 0) ownerObj.dutiesAssigned--;
-
-            // Add New (You)
-            slot.assigned.push(email);
-            updateAssignmentMeta(slot, email, 'EXCHANGE');
-            const me = staffData.find(s => s.email === email);
-            if (me) me.dutiesAssigned = (me.dutiesAssigned || 0) + 1;
-
-            await syncSlotsToCloud(key);
-            await syncStaffToCloud();
-            window.closeModal('day-detail-modal');
-            renderStaffCalendar(email);
+            // ⚛️ Atomic swap: server checks the request is still open (first taker wins)
+            window._isVolunteering = true;
+            try {
+                const res = await invigCommitSlotOps(key, [
+                    slotOp.arrRemove('assigned', originalOwner),
+                    slotOp.arrRemove('exchangeRequests', originalOwner),
+                    slotOp.arrAdd('assigned', email),
+                    slotOp.mapSet('assignmentMeta', email, invigBuildAssignmentMeta('EXCHANGE'))
+                ]);
+                window.closeModal('day-detail-modal');
+                renderStaffCalendar(email);
+                if (res.ok) logActivity("Exchange Accepted", `${getNameFromEmail(email)} took duty ${key} from ${getNameFromEmail(originalOwner)}.`);
+            } finally {
+                window._isVolunteering = false;
+            }
             return;
         } else {
             return; // Cancelled
@@ -5979,18 +6333,17 @@ async function volunteer(key, email) {
 
     window._isVolunteering = true;
     try {
-        slot.assigned.push(email);
-        updateAssignmentMeta(slot, email, 'VOLUNTEER');
-        const me = staffData.find(s => s.email === email);
-        if (me) me.dutiesAssigned = (me.dutiesAssigned || 0) + 1;
-
-        // ✅ LOG the volunteering action so it appears in Activity Feed
-        await logActivity("Volunteered", `${getNameFromEmail(email)} volunteered for duty on ${key}.`);
-
-        await syncSlotsToCloud(key); // FIX: Ensure state syncs authoritatively
-        await syncStaffToCloud();
+        // ⚛️ Atomic: the server re-checks lock + capacity, so two people can't overfill a slot.
+        // (Duty counts are derived from slots, so the staff directory is no longer rewritten here.)
+        const res = await invigCommitSlotOps(key, [
+            slotOp.arrAdd('assigned', email),
+            slotOp.mapSet('assignmentMeta', email, invigBuildAssignmentMeta('VOLUNTEER'))
+        ]);
         window.closeModal('day-detail-modal');
         if (typeof renderStaffCalendar === 'function') renderStaffCalendar(email);
+
+        // ✅ LOG the volunteering action so it appears in Activity Feed
+        if (res.ok) logActivity("Volunteered", `${getNameFromEmail(email)} volunteered for duty on ${key}.`);
     } catch (e) {
         await UiModal.alert("Volunteering failed: " + e.message);
     } finally {
@@ -6285,9 +6638,8 @@ async function acceptExchange(key, buyerEmail, sellerEmail) {
       if (!slot.assigned.includes(sellerEmail)) {
           // Seller was removed by admin or already swapped.
           // Force cleanup of the stale request.
-          if (slot.exchangeRequests) {
-              slot.exchangeRequests = slot.exchangeRequests.filter(e => e !== sellerEmail);
-              await syncSlotsToCloud(key); // <--- ADD 'key' HERE
+          if (slot.exchangeRequests && slot.exchangeRequests.includes(sellerEmail)) {
+              await invigCommitSlotOps(key, [slotOp.arrRemove('exchangeRequests', sellerEmail)], { quiet: true });
           }
           await UiModal.alert("⚠️ This exchange is no longer valid. The original owner is no longer assigned to this duty.");
           if (typeof renderExchangeMarket === 'function') renderExchangeMarket(buyerEmail);
@@ -6296,18 +6648,23 @@ async function acceptExchange(key, buyerEmail, sellerEmail) {
 
     window._isAcceptingExchange = true;
     try {
-        // 2. Perform Swap
-        slot.assigned = slot.assigned.filter(e => e !== sellerEmail);
-        slot.exchangeRequests = slot.exchangeRequests.filter(e => e !== sellerEmail);
-        slot.assigned.push(buyerEmail);
-        updateAssignmentMeta(slot, buyerEmail, 'EXCHANGE');
+        // 2. Perform Swap atomically — the server confirms the request is still open,
+        //    so if two people accept at once only the first one gets the duty.
+        const swapRes = await invigCommitSlotOps(key, [
+            slotOp.arrRemove('assigned', sellerEmail),
+            slotOp.arrRemove('exchangeRequests', sellerEmail),
+            slotOp.arrAdd('assigned', buyerEmail),
+            slotOp.mapSet('assignmentMeta', buyerEmail, invigBuildAssignmentMeta('EXCHANGE'))
+        ]);
+        if (!swapRes.ok) {
+            window.closeModal('day-detail-modal');
+            if (typeof renderExchangeMarket === 'function') renderExchangeMarket(buyerEmail);
+            return;
+        }
 
-        // 3. Update Stats
+        // 3. Stats are derived from slots (no staff-directory rewrite needed)
         const seller = staffData.find(s => s.email === sellerEmail);
         const buyer = staffData.find(s => s.email === buyerEmail);
-
-        if (seller && seller.dutiesAssigned > 0) seller.dutiesAssigned--;
-        if (buyer) buyer.dutiesAssigned = (buyer.dutiesAssigned || 0) + 1;
 
         // 4. LOGGING
         await logActivity("Exchange Accepted", `${getNameFromEmail(buyerEmail)} took duty ${key} from ${getNameFromEmail(sellerEmail)}.`);
@@ -6339,11 +6696,10 @@ async function acceptExchange(key, buyerEmail, sellerEmail) {
             }
         }
 
-            // 5. Sync
-            await syncSlotsToCloud(key);
-            await syncStaffToCloud();
-
-            await UiModal.alert(`Success! You have accepted the duty from ${sellerName}.`);
+            // 5. Already synced atomically above
+            await UiModal.alert(swapRes.queued
+                ? `Saved on this device. The exchange from ${sellerName} will be confirmed when you are back online.`
+                : `Success! You have accepted the duty from ${sellerName}.`);
 
             window.closeModal('day-detail-modal');
             renderStaffCalendar(buyerEmail);
@@ -6380,20 +6736,16 @@ window.postForExchange = async function (key, email) {
 
     window._isPostingExchange = true;
     try {
-        if (!slot.exchangeRequests) slot.exchangeRequests = [];
-
-        if (!slot.exchangeRequests.includes(email)) {
-            slot.exchangeRequests.push(email);
-            await logActivity("Exchange Posted", `${getNameFromEmail(email)} posted ${key} for exchange.`);
+        if (!(slot.exchangeRequests || []).includes(email)) {
+            window.closeModal('day-detail-modal');
+            const res = await invigCommitSlotOps(key, [slotOp.arrAdd('exchangeRequests', email)]);
+            if (res.ok) logActivity("Exchange Posted", `${getNameFromEmail(email)} posted ${key} for exchange.`);
 
             try {
                 renderStaffCalendar(email);
                 if (typeof renderExchangeMarket === "function") renderExchangeMarket(email);
                 if (typeof renderStaffUpcomingSummary === "function") renderStaffUpcomingSummary(email);
-                window.closeModal('day-detail-modal');
             } catch (e) { }
-
-            await syncSlotsToCloud(key);
         }
     } catch (e) {
         await UiModal.alert("Error posting exchange: " + e.message);
@@ -6416,16 +6768,14 @@ window.withdrawExchange = async function (key, email) {
     window._isWithdrawingExchange = true;
     try {
         if (slot.exchangeRequests) {
-            slot.exchangeRequests = slot.exchangeRequests.filter(e => e !== email);
-            await logActivity("Exchange Withdrawn", `${getNameFromEmail(email)} withdrew request for ${key}.`);
+            window.closeModal('day-detail-modal');
+            const res = await invigCommitSlotOps(key, [slotOp.arrRemove('exchangeRequests', email)]);
+            if (res.ok) logActivity("Exchange Withdrawn", `${getNameFromEmail(email)} withdrew request for ${key}.`);
 
             try {
                 renderStaffCalendar(email);
                 if (typeof renderExchangeMarket === "function") renderExchangeMarket(email);
-                window.closeModal('day-detail-modal');
             } catch (e) { console.error("UI Update Error:", e); }
-
-            await syncSlotsToCloud(key);
         }
     } catch (e) {
         await UiModal.alert("Error withdrawing exchange: " + e.message);

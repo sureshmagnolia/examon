@@ -796,6 +796,20 @@ export function applyDocRealtimePayload(info, payload) {
 }
 
 /**
+ * Supabase Realtime `postgres_changes` filter for an onSnapshot target.
+ * Document listeners filter by primary key (when the id is filter-safe) so they
+ * only receive their own row; collection listeners filter by college.
+ */
+export function buildRealtimeFilter(info, isDoc = false) {
+    if (!info) return undefined;
+    if (isDoc && info.pkCol && typeof info.docId === 'string' && /^[A-Za-z0-9_.@-]{1,200}$/.test(info.docId)) {
+        return `${info.pkCol}=eq.${info.docId}`;
+    }
+    if (!info.collegeId) return undefined;
+    return info.table === 'colleges' ? `id=eq.${info.collegeId}` : `college_id=eq.${info.collegeId}`;
+}
+
+/**
  * Applies a batch of Supabase `postgres_changes` payloads incrementally onto
  * an in-memory `Map<id, { id, data }>` and re-evaluates Firestore query constraints.
  * Returns `{ needsRefetch: true }` when a full query refresh is safer (e.g. `limit` + `DELETE`
@@ -915,4 +929,198 @@ export function resolveDayClickTarget({ sessionKeys = [], selectedSlotKey = null
         sortedKeys,
         targetKey
     };
+}
+
+// ============================================================================
+// ATOMIC INVIGILATION SLOT OPERATIONS
+// Client mirror of public.invig_apply_ops_to_slot (supabase/migrations/001).
+// Slot changes are sent to the server as small "ops" (add me / remove me /
+// set field) instead of rewriting the whole day shard, so concurrent faculty
+// actions merge instead of overwriting each other.
+// ============================================================================
+
+/** Identity of a slot array element: an email string or an object's `email` (case-insensitive). */
+export function invigItemId(item) {
+    if (typeof item === 'string') return item.trim().toLowerCase();
+    if (isPlainObject(item) && typeof item.email === 'string') return item.email.trim().toLowerCase();
+    return null;
+}
+
+/** JSON.stringify with sorted object keys, so equal objects compare equal. */
+export function stableStringify(val) {
+    if (Array.isArray(val)) return `[${val.map((v) => stableStringify(v === undefined ? null : v)).join(',')}]`;
+    if (val && typeof val === 'object') {
+        const keys = Object.keys(val).filter((k) => val[k] !== undefined).sort();
+        return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(val[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(val === undefined ? null : val);
+}
+
+function itemMatchesOp(elem, op) {
+    if (typeof op.id === 'string') return invigItemId(elem) === op.id.trim().toLowerCase();
+    return stableStringify(elem) === stableStringify(op.value);
+}
+
+/** Builders for the op format understood by invig_apply_slot_ops. */
+export const slotOp = {
+    set: (field, value) => ({ op: 'set', field, value }),
+    unset: (field) => ({ op: 'unset', field }),
+    arrAdd: (field, value) => {
+        const id = invigItemId(value);
+        return id !== null ? { op: 'arr_add', field, id, value } : { op: 'arr_add', field, value };
+    },
+    arrRemove: (field, itemOrEmail) => {
+        const id = invigItemId(itemOrEmail);
+        return id !== null ? { op: 'arr_remove', field, id } : { op: 'arr_remove', field, value: itemOrEmail };
+    },
+    mapSet: (field, key, value) => ({ op: 'map_set', field, key, value }),
+    mapUnset: (field, key) => ({ op: 'map_unset', field, key }),
+    deleteSlot: () => ({ op: 'delete_slot' })
+};
+
+function cloneJson(val) {
+    return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+}
+
+/**
+ * Applies ops to a slot (returns a new object; `null` when the slot is deleted).
+ * Same semantics as the SQL function, used for optimistic UI updates.
+ */
+export function applySlotOps(slot, ops = []) {
+    let s = isPlainObject(slot) ? cloneJson(slot) : {};
+    for (const op of ops || []) {
+        if (!op) continue;
+        const f = op.field;
+        switch (op.op) {
+            case 'delete_slot':
+                return null;
+            case 'set':
+                s[f] = cloneJson(op.value);
+                break;
+            case 'unset':
+                delete s[f];
+                break;
+            case 'arr_add':
+            case 'arr_remove': {
+                const arr = Array.isArray(s[f]) ? s[f].filter((e) => !itemMatchesOp(e, op)) : [];
+                if (op.op === 'arr_add') arr.push(cloneJson(op.value));
+                s[f] = arr;
+                break;
+            }
+            case 'map_set': {
+                const obj = isPlainObject(s[f]) ? { ...s[f] } : {};
+                obj[op.key] = cloneJson(op.value);
+                s[f] = obj;
+                break;
+            }
+            case 'map_unset': {
+                const obj = isPlainObject(s[f]) ? { ...s[f] } : {};
+                delete obj[op.key];
+                s[f] = obj;
+                break;
+            }
+            default:
+                throw new Error(`Unknown slot op: ${op.op}`);
+        }
+    }
+    return s;
+}
+
+function arrayItemKey(item) {
+    const id = invigItemId(item);
+    return id !== null ? `id:${id}` : `v:${stableStringify(item)}`;
+}
+
+/**
+ * Computes the minimal ops that turn `base` (the slot as last seen from the
+ * cloud) into `local` (the slot as edited on this device).
+ * Arrays are diffed by element identity (email), maps key by key, other fields
+ * as whole values. Missing vs. empty array/object is treated as "no change".
+ */
+export function computeSlotOps(base, local) {
+    const hasBase = isPlainObject(base);
+    if (local === undefined || local === null) {
+        return hasBase ? [slotOp.deleteSlot()] : [];
+    }
+    if (!isPlainObject(local)) return [];
+    const b = hasBase ? base : {};
+    const ops = [];
+    const fields = new Set([...Object.keys(b), ...Object.keys(local)]);
+    for (const f of fields) {
+        const bv = b[f];
+        const lv = local[f];
+        if (lv === undefined) {
+            if (bv !== undefined) ops.push(slotOp.unset(f));
+            continue;
+        }
+        if (Array.isArray(lv) && (Array.isArray(bv) || bv === undefined || bv === null)) {
+            const bArr = Array.isArray(bv) ? bv : [];
+            const bMap = new Map(bArr.map((it) => [arrayItemKey(it), it]));
+            const lMap = new Map(lv.map((it) => [arrayItemKey(it), it]));
+            for (const [k, it] of bMap) {
+                if (!lMap.has(k)) ops.push(slotOp.arrRemove(f, it));
+            }
+            for (const [k, it] of lMap) {
+                if (!bMap.has(k) || stableStringify(bMap.get(k)) !== stableStringify(it)) {
+                    ops.push(slotOp.arrAdd(f, it));
+                }
+            }
+            continue;
+        }
+        if (isPlainObject(lv) && (isPlainObject(bv) || bv === undefined || bv === null)) {
+            const bObj = isPlainObject(bv) ? bv : {};
+            for (const k of Object.keys(bObj)) {
+                if (!(k in lv) || lv[k] === undefined) ops.push(slotOp.mapUnset(f, k));
+            }
+            for (const k of Object.keys(lv)) {
+                if (lv[k] === undefined) continue;
+                if (!(k in bObj) || stableStringify(bObj[k]) !== stableStringify(lv[k])) {
+                    ops.push(slotOp.mapSet(f, k, lv[k]));
+                }
+            }
+            continue;
+        }
+        if (stableStringify(bv) !== stableStringify(lv)) ops.push(slotOp.set(f, lv));
+    }
+    return ops;
+}
+
+/**
+ * Ops for invig_apply_advance_unav_ops: diff of one date's { FN: [], AN: [] }
+ * entry, keyed by email. Entries without an email cannot be addressed and are skipped.
+ */
+export function computeAdvanceUnavOps(date, baseEntry, localEntry) {
+    const ops = [];
+    for (const session of ['FN', 'AN']) {
+        const bArr = Array.isArray(baseEntry?.[session]) ? baseEntry[session] : [];
+        const lArr = Array.isArray(localEntry?.[session]) ? localEntry[session] : [];
+        const bMap = new Map();
+        bArr.forEach((it) => { const id = invigItemId(it); if (id) bMap.set(id, it); });
+        const lMap = new Map();
+        lArr.forEach((it) => { const id = invigItemId(it); if (id) lMap.set(id, it); });
+        for (const id of bMap.keys()) {
+            if (!lMap.has(id)) ops.push({ op: 'remove', date, session, id });
+        }
+        for (const [id, it] of lMap) {
+            if (!bMap.has(id) || stableStringify(bMap.get(id)) !== stableStringify(it)) {
+                ops.push({ op: 'add', date, session, id, value: it });
+            }
+        }
+    }
+    return ops;
+}
+
+const SLOT_REJECTION_MESSAGES = {
+    SLOT_FULL: 'This slot just filled up — someone else confirmed before you. Please pick another slot.',
+    LOCKED: '🚫 Slot Locked! Contact Admin.',
+    ADMIN_LOCKED: '🛡️ The Admin has locked this slot for manual assignment. This change is not allowed right now.',
+    ADMIN_POSTED: '🚫 This duty was assigned by the Admin and cannot be cancelled. Please use the \'Exchange\' option.',
+    EXCHANGE_GONE: '⚠️ This exchange is no longer available — another faculty member accepted it first, or it was withdrawn.',
+    NOT_ASSIGNED: '⚠️ You are no longer assigned to this duty.',
+    SLOT_GONE: '⚠️ This slot no longer exists. It may have been removed by the Admin.',
+    FORBIDDEN: '🚫 You are not allowed to make this change.'
+};
+
+export function describeSlotRejection(code) {
+    return SLOT_REJECTION_MESSAGES[code] || `⚠️ The change could not be saved (${code || 'unknown reason'}).`;
 }

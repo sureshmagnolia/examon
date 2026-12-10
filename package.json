@@ -1,14 +1,20 @@
 {
   "name": "examon",
-  "version": "12.8.86-vercel",
+  "version": "12.9.0-vercel",
   "private": true,
   "type": "module",
   "description": "ExamFlow & Invigilation Portal configured for Vercel + built-in Supabase",
   "scripts": {
     "test": "node --test tests/*.mjs",
-    "import-backup": "node scripts/import_backup.mjs"
+    "import-backup": "node scripts/import_backup.mjs",
+    "build:css": "tailwindcss -c tailwind.invigilation.config.cjs -i styles/tailwind-input.css -o invigilation.tailwind.css --minify",
+    "test:sql": "bash tests/sql/run.sh && bash tests/sql/concurrency.sh",
+    "test:e2e": "bash tests/e2e/run.sh"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.4"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.17"
   }
 }
