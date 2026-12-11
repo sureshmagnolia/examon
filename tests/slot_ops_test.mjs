@@ -149,7 +149,8 @@ test('daily cleanup retention helpers', async () => {
     assert.equal(await pruneOlderThan(fake, 'activity_logs', 't', 0, now), 0, 'disabled');
 });
 
-test('invigilation.tailwind.css is up to date with the Tailwind classes in the source', async (t) => {
+for (const [cssFile, cfg] of [['invigilation.tailwind.css', 'tailwind.invigilation.config.cjs'], ['examflow.tailwind.css', 'tailwind.examflow.config.cjs']])
+test(`${cssFile} is up to date with the Tailwind classes in the source`, async (t) => {
     const fs = await import('node:fs');
     const os = await import('node:os');
     const path = await import('node:path');
@@ -157,8 +158,8 @@ test('invigilation.tailwind.css is up to date with the Tailwind classes in the s
     const bin = path.resolve('node_modules/.bin/tailwindcss');
     if (!fs.existsSync(bin)) return t.skip('tailwindcss not installed (npm install)');
     const out = path.join(os.tmpdir(), `examon-tw-${process.pid}.css`);
-    execFileSync(bin, ['-c', 'tailwind.invigilation.config.cjs', '-i', 'styles/tailwind-input.css', '-o', out, '--minify'], { stdio: 'ignore' });
+    execFileSync(bin, ['-c', cfg, '-i', 'styles/tailwind-input.css', '-o', out, '--minify'], { stdio: 'ignore' });
     const fresh = fs.readFileSync(out, 'utf8');
     fs.unlinkSync(out);
-    assert.equal(fresh, fs.readFileSync('invigilation.tailwind.css', 'utf8'), 'Run `npm run build:css` and commit invigilation.tailwind.css');
+    assert.equal(fresh, fs.readFileSync(cssFile, 'utf8'), `Run \`npm run build:css\` and commit ${cssFile}`);
 });

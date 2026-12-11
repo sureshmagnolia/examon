@@ -13,6 +13,7 @@ class Query {
     lte(c, v) { this.q.filters.push([c, '<=', v]); return this; }
     lt(c, v) { this.q.filters.push([c, '<', v]); return this; }
     in(c, v) { this.q.filters.push([c, 'in', v]); return this; }
+    or(expr) { this.q.filters.push(['__or__', 'or', expr]); return this; }
     order(c, o = {}) { this.q.mods.order = [c, o.ascending !== false]; return this; }
     limit(n) { this.q.mods.limit = n; return this; }
     maybeSingle() { this.q.mods.single = true; return this; }

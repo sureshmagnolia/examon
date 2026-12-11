@@ -46,6 +46,31 @@ You can import an existing `ExamFlow_Full_Backup_*.json` in either of two ways:
 
 ---
 
+## Upgrading to v12.10 (Leaner ExamFlow on the Free Tier)
+
+v12.10 cuts what the main ExamFlow page downloads and how heavy it is to open:
+
+* **Re-download only what changed**: every record the browser reads is remembered (IndexedDB) with a fingerprint.
+  The next read asks Supabase "has this changed?" through `bridge_get_doc`; if not, only a few bytes come back.
+  Settings (with the college logo), staff, scribe lists, session headers with room allotments, and the refresh
+  that runs every time you switch back to the tab now cost almost nothing when nothing changed. In the test
+  fixture a reload went from 165 KB to 1 KB of database traffic.
+* **Merge saves on the server**: `setDoc(..., {merge: true})` and `updateDoc()` used to download the whole record
+  before saving it. They now send only the changed fields to `bridge_merge_doc`, which merges them under a row lock,
+  so two admins saving at once no longer overwrite each other (e.g. adding two team members at the same time).
+* **Session saves** check the old student manifest without downloading the student list.
+* **PDF engine on demand**: the Python engine for "Extract from PDF" (PyScript + pandas + pdfplumber, ≈30 MB and
+  several seconds of CPU) now loads only when you pick a PDF or press **Run Batch Extraction**, not on every page load.
+* **Pre-built styles**: `index.html` uses `examflow.tailwind.css` (≈16 KB gzipped) instead of the in-browser
+  Tailwind compiler (`tailwind.js`, ≈400 KB). Run `npm run build:css` after adding new Tailwind classes.
+
+**Deploy in this order:**
+1. Supabase SQL Editor → run [`supabase/migrations/003_bridge_lean_reads_and_merges.sql`](./supabase/migrations/003_bridge_lean_reads_and_merges.sql).
+   Both functions run with the caller's permissions (row-level security applies), so they grant no new access.
+2. Deploy this version to Vercel.
+
+The order is not critical: without step 1 the app falls back to the old read and save paths and logs a console warning.
+
 ## Upgrading to v12.9 (Invigilation for ~100 faculty on the Free Tier)
 
 v12.9 makes invigilation bookings safe when many faculty act at once, and cuts Supabase traffic:
@@ -107,6 +132,6 @@ npm test
 Database and browser tests (need a local PostgreSQL you can `createdb` on):
 
 ```bash
-npm run test:sql   # RPC rules, RLS, membership triggers, 30-way concurrent booking
-npm run test:e2e   # real invigilation.html in Chromium, several faculty at once (needs `pg` + `playwright`)
+npm run test:sql   # RPC rules, RLS, membership triggers, 30-way concurrent booking, bridge merge/read + 2000-case merge parity
+npm run test:e2e   # real invigilation.html and index.html in Chromium against Postgres (needs `pg` + `playwright`)
 ```

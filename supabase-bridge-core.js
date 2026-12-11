@@ -229,8 +229,10 @@ function mergeRecursive(target, patch, { caseInsensitiveKey = false, nowIso }) {
             out[k] = baseArr.filter(
                 (existing) => !removeVals.some((rem) => sameArrayValue(existing, rem, isEmailArr))
             );
-        } else if (isPlainObject(v) && isPlainObject(out[k])) {
-            out[k] = mergeRecursive(out[k], v, { caseInsensitiveKey: isEmailArr, nowIso });
+        } else if (isPlainObject(v)) {
+            // A missing or non-object parent becomes {} and is merged into, so
+            // arrayUnion values inside it are de-duplicated like everywhere else.
+            out[k] = mergeRecursive(isPlainObject(out[k]) ? out[k] : {}, v, { caseInsensitiveKey: isEmailArr, nowIso });
         } else {
             const resolved = deepResolveValue(v, nowIso);
             if (resolved !== undefined) {
@@ -1123,4 +1125,74 @@ const SLOT_REJECTION_MESSAGES = {
 
 export function describeSlotRejection(code) {
     return SLOT_REJECTION_MESSAGES[code] || `⚠️ The change could not be saved (${code || 'unknown reason'}).`;
+}
+
+// ---------------------------------------------------------------------------
+// Server-side merge support (migration 003: bridge_merge_doc)
+// ---------------------------------------------------------------------------
+
+/**
+ * Compiles a Firestore-style setDoc(..., {merge:true}) / updateDoc() patch into
+ * the op list understood by public.bridge_apply_merge_ops(). Applying the ops on
+ * the server gives the same document as applySentinelsAndMerge() in the browser,
+ * without downloading the record first.
+ */
+export function compileMergeOps(patchData, { isUpdate = false, nowIso = new Date().toISOString() } = {}) {
+    const ops = [];
+    const walk = (obj, prefix, ciInherit) => {
+        for (const [k, v] of Object.entries(obj || {})) {
+            const path = [...prefix, k];
+            const ci = Boolean(ciInherit || CASE_INSENSITIVE_ARRAY_KEYS.has(k));
+            if (isSentinel(v, 'deleteField')) {
+                ops.push({ o: 'unset', p: path });
+            } else if (isSentinel(v, 'serverTimestamp')) {
+                ops.push({ o: 'set', p: path, v: nowIso });
+            } else if (isSentinel(v, 'arrayUnion')) {
+                ops.push({ o: 'union', p: path, v: v.values.map((x) => deepResolveValue(x, nowIso)), ...(ci ? { ci: true } : {}) });
+            } else if (isSentinel(v, 'arrayRemove')) {
+                ops.push({ o: 'remove', p: path, v: v.values.map((x) => deepResolveValue(x, nowIso)), ...(ci ? { ci: true } : {}) });
+            } else if (isPlainObject(v)) {
+                ops.push({ o: 'obj', p: path });
+                walk(v, path, ci);
+            } else {
+                const resolved = deepResolveValue(v, nowIso);
+                if (resolved !== undefined) ops.push({ o: 'set', p: path, v: resolved });
+            }
+        }
+    };
+    for (const [k, v] of Object.entries(patchData || {})) {
+        if (isUpdate && k.includes('.')) {
+            const parts = k.split('.').filter(Boolean);
+            if (parts.length > 1) {
+                walk({ [parts[parts.length - 1]]: v }, parts.slice(0, -1), false);
+                continue;
+            }
+        }
+        walk({ [k]: v }, [], false);
+    }
+    return ops;
+}
+
+/** Cache key for a conditional read (per signed-in user, table, row and field projection). */
+export function docCacheKey(userKey, info, fields = null) {
+    const f = Array.isArray(fields) && fields.length ? [...fields].sort().join(',') : '';
+    return [userKey || '', info.table, info.collegeId && info.table !== 'colleges' ? info.collegeId : '', info.docId, f].join('|');
+}
+
+/** Picks top-level fields from a document (used when the server cannot project). */
+export function pickFields(data, fields) {
+    if (!data || typeof data !== 'object' || !Array.isArray(fields)) return data;
+    const out = {};
+    for (const f of fields) if (Object.prototype.hasOwnProperty.call(data, f)) out[f] = data[f];
+    return out;
+}
+
+/**
+ * PostgREST filter for public_seating "collegeId ==" queries, so a cleanup scan
+ * downloads one college's rows instead of every row the user can see.
+ * Returns null when the value is not safe to embed in an or=() filter.
+ */
+export function publicSeatingCollegeFilter(value) {
+    if (typeof value !== 'string' || !/^[A-Za-z0-9_.@-]{1,200}$/.test(value)) return null;
+    return `college_id.eq.${value},data->>collegeId.eq.${value}`;
 }

@@ -40,7 +40,7 @@
       ]
     },
     {
-      "source": "/invigilation\\.tailwind\\.css",
+      "source": "/(invigilation|examflow)\\.tailwind\\.css",
       "headers": [
         {
           "key": "Cache-Control",

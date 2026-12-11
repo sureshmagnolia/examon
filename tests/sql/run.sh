@@ -12,7 +12,11 @@ psql -q -v ON_ERROR_STOP=1 -d "$db" \
   -f "$root/supabase/schema.sql" \
   -f "$root/supabase/migrations/001_invigilation_scaling.sql" \
   -f "$root/supabase/migrations/001_invigilation_scaling.sql" \
-  -f "$root/supabase/migrations/002_restrict_faculty_direct_writes.sql" 2>&1 | grep -v -E 'NOTICE|wal_level|HINT' || true
+  -f "$root/supabase/migrations/002_restrict_faculty_direct_writes.sql" \
+  -f "$root/supabase/migrations/003_bridge_lean_reads_and_merges.sql" \
+  -f "$root/supabase/migrations/003_bridge_lean_reads_and_merges.sql" 2>&1 | grep -v -E 'NOTICE|wal_level|HINT' || true
 psql -q -d "$db" -c 'grant select, insert, update, delete on all tables in schema public to authenticated' >/dev/null
-psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$here/invigilation_rpc_test.sql" 2>&1 | grep -E 'ok -|FAILED|ERROR' 
+psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$here/invigilation_rpc_test.sql" 2>&1 | grep -E 'ok -|FAILED|ERROR'
+psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$here/bridge_rpc_test.sql" 2>&1 | grep -E 'ok -|FAILED|ERROR' 
+node "$here/merge_parity.mjs" "$db"
 dropdb "$db"

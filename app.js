@@ -4261,8 +4261,13 @@ window.deleteSessionFromCloud = deleteSessionFromCloud;
             );
             
     // --- 🛡️ [GHOST CHUNK GUARD]: Clean up any existing chunks before writing new ones ---
+        // Only the manifest flags are needed here, not the (possibly multi-MB) student list.
+        const { getDocFields } = window.firebase;
+        const oldStudentRef = doc(db, 'colleges', cid, 'session_students', sessionId);
         const oldStudentSnap = await cloudOpWithNetworkGuard(
-            getDoc(doc(db, 'colleges', cid, 'session_students', sessionId)),
+            (typeof getDocFields === 'function')
+                ? getDocFields(oldStudentRef, ['isChunked', 'totalChunks'])
+                : getDoc(oldStudentRef),
             `checking previous student records (${sessionKey})`,
             20000
         );
@@ -15848,7 +15853,7 @@ window.real_populate_qp_code_session_dropdown = function () {
             // Warning state: at least one student or scribe without room
             bannerEl.className = (tabName === 'reports') ? "mb-4 block" : "mb-5 block";
             bannerEl.innerHTML = `
-            <div class="p-3.5 sm:p-4 bg-amber-50 border-l-4 border-amber-500 rounded-r-xl shadow-xs border border-amber-200/80">
+            <div class="p-3.5 sm:p-4 bg-amber-50 border-l-4 rounded-r-xl shadow-xs border border-amber-200/80">
                 <div class="flex items-start gap-3">
                     <div class="shrink-0 p-1.5 bg-amber-100 text-amber-700 rounded-lg">
                         <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -15877,7 +15882,7 @@ window.real_populate_qp_code_session_dropdown = function () {
             // Complete state
             bannerEl.className = (tabName === 'reports') ? "mb-4 block" : "mb-5 block";
             bannerEl.innerHTML = `
-            <div class="p-2.5 sm:p-3 bg-emerald-50 border-l-4 border-emerald-500 rounded-r-xl shadow-xs border border-emerald-200/80">
+            <div class="p-2.5 sm:p-3 bg-emerald-50 border-l-4 rounded-r-xl shadow-xs border border-emerald-200/80">
                 <div class="flex items-center justify-between flex-wrap gap-2">
                     <div class="flex items-center gap-2 text-xs sm:text-sm">
                         <span class="flex items-center justify-center w-5 h-5 bg-emerald-100 text-emerald-700 rounded-full font-black text-xs">✓</span>

@@ -21,7 +21,11 @@ import {
     createAuthStorageAdapter,
     applyDocRealtimePayload,
     applyCollectionRealtimePayloads,
-    buildRealtimeFilter
+    buildRealtimeFilter,
+    compileMergeOps,
+    docCacheKey,
+    pickFields,
+    publicSeatingCollegeFilter
 } from './supabase-bridge-core.js';
 
 const STORAGE_BUCKET = 'examflow-storage';
@@ -278,6 +282,7 @@ export async function signOut() {
     _lastNotifiedUid = null;
     _currentUser = null;
     authSingleton.currentUser = null;
+    await clearDocCache().catch(() => {});
     await getAuthStorage().clear();
     await sb.auth.signOut();
 }
@@ -411,14 +416,250 @@ async function fetchPublicSeatingViaApi(docId) {
     return resp.json();
 }
 
-async function readSingleDocRaw(info) {
+// ---------------------------------------------------------------------------
+// LEAN READS & SERVER MERGES (migration 003_bridge_lean_reads_and_merges.sql)
+// ---------------------------------------------------------------------------
+// Every document the browser reads is kept in IndexedDB with the server's md5
+// fingerprint. The next read sends that fingerprint and the server answers
+// "unchanged" (a few bytes) unless the row really changed. Merge writes send
+// only the changed fields; the server merges them under a row lock.
+// If the migration has not been run yet, both fall back to the old behaviour.
+const LEAN_TABLES = new Set([
+    'colleges', 'global_settings', 'college_system_data', 'exam_sessions', 'session_students',
+    'slots_daily', 'legacy_slots_data', 'legacy_data_chunks', 'public_seating', 'public_print_queue'
+]);
+const DOC_CACHE_DB = 'examon_doc_cache';
+const DOC_CACHE_STORE = 'docs';
+const DOC_CACHE_MAX_ENTRIES = 400;
+const DOC_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+const DOC_MEM_MAX_ENTRIES = 80;
+const _docMem = new Map();
+let _docIdbPromise = null;
+let _docCachePuts = 0;
+let _leanReads = 'unknown';
+let _leanWrites = 'unknown';
+
+function isMissingFunctionError(error, status) {
+    const msg = String(error?.message || '');
+    return error?.code === 'PGRST202' || status === 404 || /Could not find the function/i.test(msg);
+}
+
+function makeRpcError(error, status, fallbackMsg) {
+    const e = new Error(error?.message || fallbackMsg);
+    e.code = error?.code || '';
+    e.status = status;
+    e.details = error?.details;
+    e.hint = error?.hint;
+    e.isMissingFunction = isMissingFunctionError(error, status);
+    return e;
+}
+
+function openDocCacheDb() {
+    if (_docIdbPromise) return _docIdbPromise;
+    _docIdbPromise = new Promise((resolve) => {
+        try {
+            if (typeof indexedDB === 'undefined') return resolve(null);
+            const req = indexedDB.open(DOC_CACHE_DB, 1);
+            req.onupgradeneeded = () => {
+                if (!req.result.objectStoreNames.contains(DOC_CACHE_STORE)) req.result.createObjectStore(DOC_CACHE_STORE);
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+            req.onblocked = () => resolve(null);
+        } catch (_) {
+            resolve(null);
+        }
+    });
+    return _docIdbPromise;
+}
+
+function idbRequest(db, mode, fn) {
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(DOC_CACHE_STORE, mode);
+            const req = fn(tx.objectStore(DOC_CACHE_STORE));
+            if (req) {
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => resolve(undefined);
+            } else {
+                tx.oncomplete = () => resolve(undefined);
+                tx.onerror = () => resolve(undefined);
+            }
+        } catch (_) {
+            resolve(undefined);
+        }
+    });
+}
+
+function rememberInMemory(key, entry) {
+    _docMem.delete(key);
+    _docMem.set(key, entry);
+    while (_docMem.size > DOC_MEM_MAX_ENTRIES) _docMem.delete(_docMem.keys().next().value);
+}
+
+async function docCacheGet(key) {
+    if (_docMem.has(key)) return _docMem.get(key);
+    const db = await openDocCacheDb();
+    if (!db) return null;
+    const entry = await idbRequest(db, 'readonly', (st) => st.get(key));
+    if (entry && typeof entry.hash === 'string' && typeof entry.json === 'string') {
+        rememberInMemory(key, entry);
+        return entry;
+    }
+    return null;
+}
+
+async function pruneDocCache(db) {
+    const all = [];
+    await new Promise((resolve) => {
+        try {
+            const tx = db.transaction(DOC_CACHE_STORE, 'readonly');
+            const req = tx.objectStore(DOC_CACHE_STORE).openCursor();
+            req.onsuccess = () => {
+                const cur = req.result;
+                if (!cur) return resolve();
+                all.push({ key: cur.key, t: Number(cur.value?.t) || 0 });
+                cur.continue();
+            };
+            req.onerror = () => resolve();
+        } catch (_) {
+            resolve();
+        }
+    });
+    if (all.length <= DOC_CACHE_MAX_ENTRIES) return;
+    all.sort((a, b) => a.t - b.t);
+    const doomed = all.slice(0, all.length - DOC_CACHE_MAX_ENTRIES);
+    await idbRequest(db, 'readwrite', (st) => { doomed.forEach((d) => st.delete(d.key)); return null; });
+}
+
+async function docCachePut(key, hash, json) {
+    if (typeof json !== 'string' || json.length > DOC_CACHE_MAX_CHARS) {
+        await docCacheDelete(key);
+        return;
+    }
+    const entry = { hash, json, t: Date.now() };
+    rememberInMemory(key, entry);
+    const db = await openDocCacheDb();
+    if (!db) return;
+    await idbRequest(db, 'readwrite', (st) => st.put(entry, key));
+    if (++_docCachePuts % 25 === 0) pruneDocCache(db).catch(() => {});
+}
+
+async function docCacheDelete(key) {
+    _docMem.delete(key);
+    const db = await openDocCacheDb();
+    if (db) await idbRequest(db, 'readwrite', (st) => st.delete(key));
+}
+
+export async function clearDocCache() {
+    _docMem.clear();
+    const db = await openDocCacheDb();
+    if (db) await idbRequest(db, 'readwrite', (st) => st.clear());
+}
+
+function leanUserKey() {
+    return String(_currentUser?.email || '').trim().toLowerCase();
+}
+
+function scopedCollegeId(info) {
+    return info.collegeId && info.table !== 'colleges' ? info.collegeId : null;
+}
+
+async function readDocLean(info, fields) {
+    const sb = getSupabase();
+    const key = docCacheKey(leanUserKey(), info, fields);
+    const cached = await docCacheGet(key);
+    const call = (knownHash) => sb.rpc('bridge_get_doc', {
+        p_table: info.table,
+        p_college_id: scopedCollegeId(info),
+        p_doc_id: info.docId,
+        p_known_hash: knownHash,
+        p_fields: Array.isArray(fields) && fields.length ? fields : null
+    });
+    let { data, error, status } = await call(cached ? cached.hash : null);
+    if (error) throw makeRpcError(error, status, 'bridge_get_doc failed');
+    if (!data || !data.exists) {
+        if (cached) await docCacheDelete(key);
+        return { exists: false, data: null };
+    }
+    if (data.unchanged) {
+        if (cached) {
+            try {
+                return { exists: true, data: JSON.parse(cached.json) };
+            } catch (_) {
+                await docCacheDelete(key);
+            }
+        }
+        ({ data, error, status } = await call(null));
+        if (error) throw makeRpcError(error, status, 'bridge_get_doc failed');
+        if (!data || !data.exists) return { exists: false, data: null };
+    }
+    const docData = data.data ?? {};
+    await docCachePut(key, data.hash, JSON.stringify(docData));
+    return { exists: true, data: docData };
+}
+
+async function mergeDocOnServer(info, payload, { isUpdate, nowIso }) {
+    const sb = getSupabase();
+    const ops = compileMergeOps(payload, { isUpdate, nowIso });
+    const { error, status } = await sb.rpc('bridge_merge_doc', {
+        p_table: info.table,
+        p_college_id: scopedCollegeId(info),
+        p_doc_id: info.docId,
+        p_ops: ops,
+        p_must_exist: Boolean(isUpdate)
+    });
+    if (error) {
+        if (error.code === 'P0002') {
+            throw new Error(`Document does not exist: ${(info.segments || []).join('/')}`);
+        }
+        throw makeRpcError(error, status, 'bridge_merge_doc failed');
+    }
+}
+
+async function tryServerMerge(info, payload, opts) {
+    if (_leanWrites === 'missing' || !LEAN_TABLES.has(info.table) || !info.docId) return false;
+    try {
+        await mergeDocOnServer(info, payload, opts);
+        _leanWrites = 'ok';
+        return true;
+    } catch (err) {
+        if (err && err.isMissingFunction) {
+            _leanWrites = 'missing';
+            console.warn('Supabase migration 003 not installed: merge saves use the slower read-then-write path.');
+            return false;
+        }
+        throw err;
+    }
+}
+
+async function readSingleDocRaw(info, { fields = null } = {}) {
     // Public student & test-seating portals use the cached, privacy-filtered Vercel API route.
     const { isPublicPortal } = getActivePortalContext();
     if (info.table === 'public_seating' && (isPublicPortal || !_currentUser)) {
         const res = await fetchPublicSeatingViaApi(info.docId);
-        return { exists: Boolean(res?.exists), data: res?.data || null };
+        const data = res?.data || null;
+        return { exists: Boolean(res?.exists), data: fields && data ? pickFields(data, fields) : data };
     }
 
+    if (_leanReads !== 'missing' && _currentUser && LEAN_TABLES.has(info.table) && info.docId) {
+        try {
+            const res = await readDocLean(info, fields);
+            _leanReads = 'ok';
+            return res;
+        } catch (err) {
+            if (!(err && err.isMissingFunction)) throw err;
+            _leanReads = 'missing';
+            console.warn('Supabase migration 003 not installed: reads download whole documents.');
+        }
+    }
+
+    const raw = await readSingleDocRawDirect(info);
+    if (fields && raw.exists) return { exists: true, data: pickFields(raw.data, fields) };
+    return raw;
+}
+
+async function readSingleDocRawDirect(info) {
     const sb = getSupabase();
     let q = sb.from(info.table).select(`${info.pkCol}, data`).eq(info.pkCol, info.docId);
     if (info.collegeId && info.table !== 'colleges') {
@@ -435,15 +676,27 @@ export async function getDoc(docRef) {
     return makeDocSnapshot(docRef, exists, data);
 }
 
+/**
+ * Reads only some top-level fields of a document (e.g. a manifest flag inside a
+ * multi-megabyte record). Not part of the Firestore API: callers must check it exists.
+ */
+export async function getDocFields(docRef, fields = []) {
+    const info = docRef._info;
+    const { exists, data } = await readSingleDocRaw(info, { fields: fields.flat().filter(Boolean) });
+    return makeDocSnapshot(docRef, exists, data);
+}
+
 export async function setDoc(docRef, payload, options = {}) {
     const sb = getSupabase();
     const info = docRef._info;
     const nowIso = new Date().toISOString();
     const merge = Boolean(options && options.merge);
 
+    if (merge && await tryServerMerge(info, payload, { isUpdate: false, nowIso })) return;
+
     let existingData = null;
     if (merge) {
-        const current = await readSingleDocRaw(info);
+        const current = await readSingleDocRawDirect(info);
         if (current.exists) existingData = current.data;
     }
 
@@ -460,7 +713,9 @@ export async function updateDoc(docRef, patch) {
     const info = docRef._info;
     const nowIso = new Date().toISOString();
 
-    const current = await readSingleDocRaw(info);
+    if (await tryServerMerge(info, patch, { isUpdate: true, nowIso })) return;
+
+    const current = await readSingleDocRawDirect(info);
     if (!current.exists) {
         throw new Error(`Document does not exist: ${docRef.path}`);
     }
@@ -532,6 +787,13 @@ async function fetchCollectionRows(info, constraints = []) {
     let q = sb.from(info.table).select(selectClause);
     if (info.collegeId && info.table !== 'colleges') {
         q = q.eq('college_id', info.collegeId);
+    }
+
+    // public_seating "collegeId ==" scans: fetch one college's rows, not every visible row.
+    if (info.table === 'public_seating') {
+        const colWhere = constraints.find((c) => c && c.type === 'where' && c.field === 'collegeId' && c.op === '==');
+        const orFilter = colWhere ? publicSeatingCollegeFilter(colWhere.value) : null;
+        if (orFilter) q = q.or(orFilter);
     }
 
     // SQL-level primary key pushdown (e.g. slots_daily shard_id ranges)

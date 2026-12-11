@@ -8,16 +8,11 @@
     <title>ExamFlow v12.8.86</title>
 
     <script src="/api/env.js"></script>
-    <script src="tailwind.js"></script>
-    <script>
-          // Suppress Tailwind CDN production warning
-          if (window.tailwind) window.tailwind.config = { corePlugins: { preflight: true } };
-    </script>
+    <!-- Prebuilt Tailwind (npm run build:css) in place of the in-browser tailwind.js compiler -->
+    <link rel="stylesheet" href="examflow.tailwind.css?v=12.10.0">
     <script src="jspdf.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <script src="jspdf.plugin.autotable.min.js"></script>
-    <link rel="stylesheet" href="https://pyscript.net/releases/2024.1.1/core.css">
-    <script type="module" src="https://pyscript.net/releases/2024.1.1/core.js"></script>
     <script src="drive_sync.js?v=12.8.86"></script>
     <script async defer src="https://apis.google.com/js/api.js" onload="gapiLoaded()"></script>
     <script async defer src="https://accounts.google.com/gsi/client" onload="gisLoaded()"></script>
@@ -32,7 +27,7 @@
     import { initializeApp } from "./supabase-bridge.js";
     import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "./supabase-bridge.js";
     import {
-        initializeFirestore, getFirestore, doc, getDoc, setDoc, deleteDoc,
+        initializeFirestore, getFirestore, doc, getDoc, getDocFields, setDoc, deleteDoc,
         collection, query, where, getDocs, orderBy, documentId, selectFields,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
         onSnapshot, writeBatch, persistentLocalCache, persistentMultipleTabManager, serverTimestamp
@@ -50,7 +45,7 @@
 
     window.firebase = {
         auth, db, storage, provider, signInWithPopup, signOut, onAuthStateChanged,
-        doc, getDoc, setDoc, deleteDoc,
+        doc, getDoc, getDocFields, setDoc, deleteDoc,
         collection, query, where, getDocs, orderBy, documentId, selectFields,
         addDoc, updateDoc, arrayUnion, arrayRemove, deleteField,
         onSnapshot, writeBatch, serverTimestamp,
@@ -873,7 +868,7 @@
                                         class="mt-1 block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
                                 </div>
 
-                                <button id="run-button" py-click="start_extraction"
+                                <button id="run-button" type="button"
                                     class="w-full inline-flex justify-center items-center rounded-md border border-transparent bg-indigo-600 py-2 px-4 text-sm font-medium text-white shadow-sm hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-50">
                                     <span id="spinner" class="loader-spin -ml-1 mr-3 h-5 w-5 text-white hidden"></span>
                                     <span id="button-text">Run Batch Extraction</span>
@@ -5782,10 +5777,83 @@
 
         
 
-        <py-config class="hidden">
-            packages = ["pandas", "pdfplumber==0.9.0"]
-        </py-config>
-        <py-script src="main.py"></py-script>
+        <script>
+        // The Python PDF engine (PyScript + Pyodide + pandas + pdfplumber, ~30 MB and
+        // several seconds of CPU) is loaded only when someone uses "Extract from PDF",
+        // instead of on every page load. Picking a PDF starts the download early.
+        (function () {
+            var PYSCRIPT = 'https://pyscript.net/releases/2024.1.1/';
+            var ready = null;
+            function loadPythonEngine() {
+                if (typeof window.start_extraction === 'function') return Promise.resolve();
+                if (ready) return ready;
+                ready = new Promise(function (resolve, reject) {
+                    var css = document.createElement('link');
+                    css.rel = 'stylesheet';
+                    css.href = PYSCRIPT + 'core.css';
+                    document.head.appendChild(css);
+                    var cfg = document.createElement('py-config');
+                    cfg.className = 'hidden';
+                    cfg.textContent = 'packages = ["pandas", "pdfplumber==0.9.0"]';
+                    document.body.appendChild(cfg);
+                    var py = document.createElement('py-script');
+                    py.setAttribute('src', 'main.py');
+                    document.body.appendChild(py);
+                    var core = document.createElement('script');
+                    core.type = 'module';
+                    core.src = PYSCRIPT + 'core.js';
+                    core.onerror = function () { reject(new Error('Could not download the Python engine. Check the internet connection.')); };
+                    document.head.appendChild(core);
+                    var started = Date.now();
+                    (function poll() {
+                        if (typeof window.start_extraction === 'function') return resolve();
+                        if (Date.now() - started > 240000) return reject(new Error('The Python engine took too long to start.'));
+                        setTimeout(poll, 250);
+                    })();
+                });
+                ready.catch(function () { ready = null; });
+                return ready;
+            }
+            window.loadPythonEngine = loadPythonEngine;
+
+            function wire() {
+                var btn = document.getElementById('run-button');
+                var fileInput = document.getElementById('pdf-file');
+                if (fileInput) fileInput.addEventListener('change', function () {
+                    if (fileInput.files && fileInput.files.length) loadPythonEngine().catch(function () {});
+                });
+                if (!btn) return;
+                btn.addEventListener('click', function (ev) {
+                    if (typeof window.start_extraction === 'function') return window.start_extraction(ev);
+                    if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+                        alert('Please select at least one PDF file.');
+                        return;
+                    }
+                    var status = document.getElementById('status');
+                    var label = document.getElementById('button-text');
+                    var spinner = document.getElementById('spinner');
+                    var oldLabel = label ? label.innerText : '';
+                    btn.disabled = true;
+                    if (spinner) spinner.classList.remove('hidden');
+                    if (label) label.innerText = 'Loading PDF engine...';
+                    if (status) status.innerText = 'Loading the Python PDF engine (first time only; about 30 MB, may take a minute)...';
+                    loadPythonEngine().then(function () {
+                        btn.disabled = false;
+                        if (spinner) spinner.classList.add('hidden');
+                        if (label) label.innerText = oldLabel;
+                        return window.start_extraction(ev);
+                    }).catch(function (err) {
+                        btn.disabled = false;
+                        if (spinner) spinner.classList.add('hidden');
+                        if (label) label.innerText = oldLabel;
+                        if (status) status.innerText = 'Error: ' + (err && err.message ? err.message : err);
+                    });
+                });
+            }
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
+            else wire();
+        })();
+        </script>
         <script src="ui-modal.js?v=12.8.75"></script>
     <!-- === MEMORY QUOTA QUARANTINE MODAL === -->
 
@@ -6021,7 +6089,7 @@
                     <!-- ================================================= -->
 
 <script src="session_export.js?v=12.8.84"></script>
-<script src="app.js?v=12.8.87"></script>
+<script src="app.js?v=12.10.0"></script>
 <script src="excel_extraction.js"></script>    
 <!-- Global Datalist for Searchable Parent Rooms -->
 <datalist id="parent-rooms-list"></datalist>
